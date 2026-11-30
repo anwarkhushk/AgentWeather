@@ -1,0 +1,184 @@
+{
+  "run_id": "run_20261126T181628Z_7506939d",
+  "run_type": "hourly",
+  "run_timestamp": "2026-11-26T18:16:28.749824+00:00",
+  "feature_timestamp": "2026-11-25T23:00:00",
+  "target_timestamp": "2026-11-26T23:00:00",
+  "forecasts": {
+    "AQI": {
+      "run_id": "run_20261126T181628Z_7506939d",
+      "metric": "AQI",
+      "forecast_value": 85.9245,
+      "unit": "US AQI",
+      "feature_timestamp": "2026-11-25T23:00:00",
+      "target_timestamp": "2026-11-26T23:00:00",
+      "forecast_horizon_hours": 24,
+      "model_name": "aqi_lstm",
+      "model_version": "1",
+      "model_family": "deep_learning_lstm",
+      "promotion_candidate": true,
+      "selection_status": "EXISTING_CHAMPION",
+      "metadata": {
+        "validation_RMSE": 17.6329,
+        "current_observed_value": 104.0
+      }
+    },
+    "Temperature": {
+      "run_id": "run_20261126T181628Z_7506939d",
+      "metric": "Temperature",
+      "forecast_value": 24.6746,
+      "unit": "\u00b0C",
+      "feature_timestamp": "2026-11-25T23:00:00",
+      "target_timestamp": "2026-11-26T23:00:00",
+      "forecast_horizon_hours": 24,
+      "model_name": "temperature_sarimax",
+      "model_version": "2",
+      "model_family": "statistical_sarimax",
+      "promotion_candidate": true,
+      "selection_status": "EXISTING_CHAMPION",
+      "metadata": {
+        "validation_RMSE": 1.1173993238640132,
+        "current_observed_value": 24.77
+      }
+    },
+    "Humidity": {
+      "run_id": "run_20261126T181628Z_7506939d",
+      "metric": "Humidity",
+      "forecast_value": 64.574,
+      "unit": "%",
+      "feature_timestamp": "2026-11-25T23:00:00",
+      "target_timestamp": "2026-11-26T23:00:00",
+      "forecast_horizon_hours": 24,
+      "model_name": "humidity_sarimax",
+      "model_version": "1",
+      "model_family": "statistical_sarimax",
+      "promotion_candidate": true,
+      "selection_status": "EXISTING_CHAMPION",
+      "metadata": {
+        "validation_RMSE": 13.906492860987983,
+        "current_observed_value": 63.0
+      }
+    },
+    "Precipitation": {
+      "run_id": "run_20261126T181628Z_7506939d",
+      "metric": "Precipitation",
+      "forecast_value": 0.0,
+      "unit": "mm",
+      "feature_timestamp": "2026-11-25T23:00:00",
+      "target_timestamp": "2026-11-26T23:00:00",
+      "forecast_horizon_hours": 24,
+      "model_name": "naive_baseline_24h",
+      "model_version": "baseline",
+      "model_family": "naive_persistence_24h",
+      "promotion_candidate": false,
+      "selection_status": "RETAIN_BASELINE",
+      "metadata": {
+        "validation_RMSE": 0.0037918524785738,
+        "current_observed_value": 0.0,
+        "registered_comparison_model": "precipitation_sarimax_v1",
+        "comparison_model_prediction": 0.0,
+        "note": "Naive 24h persistence selected on validation; comparison model not promoted."
+      }
+    },
+    "Rain probability": {
+      "run_id": "run_20261126T181628Z_7506939d",
+      "metric": "Rain probability",
+      "forecast_value": 0.0065,
+      "unit": "probability",
+      "feature_timestamp": "2026-11-25T23:00:00",
+      "target_timestamp": "2026-11-26T23:00:00",
+      "forecast_horizon_hours": 24,
+      "model_name": "rain_probability_rf",
+      "model_version": "1",
+      "model_family": "classical_ml_random_forest",
+      "promotion_candidate": false,
+      "selection_status": "EXISTING_CHAMPION",
+      "metadata": {
+        "forecast_percentage": 0.65,
+        "monsoon_validated_threshold": 0.15,
+        "registered_incumbent_threshold": 0.05,
+        "rain_predicted_at_monsoon_threshold": false,
+        "rain_predicted_at_registered_threshold": false,
+        "naive_24h_rain_occurrence": 0,
+        "validation_PR_AUC": 0.20828472029786374,
+        "validation_RMSE": 0.21476239703305788
+      }
+    },
+    "UV": {
+      "run_id": "run_20261126T181628Z_7506939d",
+      "metric": "UV",
+      "forecast_value": 0.0,
+      "unit": "UV Index",
+      "feature_timestamp": "2026-11-25T23:00:00",
+      "target_timestamp": "2026-11-26T23:00:00",
+      "forecast_horizon_hours": 24,
+      "model_name": "naive_baseline_24h",
+      "model_version": "baseline",
+      "model_family": "naive_persistence_24h",
+      "promotion_candidate": false,
+      "selection_status": "RETAIN_BASELINE",
+      "metadata": {
+        "validation_RMSE": 0.1203278531172296,
+        "current_observed_value": 0.0,
+        "registered_comparison_model": "uv_sarimax_v1",
+        "comparison_model_prediction": 0.0,
+        "note": "Naive 24h persistence selected on validation; comparison model not promoted."
+      }
+    },
+    "Wind speed": {
+      "run_id": "run_20261126T181628Z_7506939d",
+      "metric": "Wind speed",
+      "forecast_value": 3.77,
+      "unit": "m/s",
+      "feature_timestamp": "2026-11-25T23:00:00",
+      "target_timestamp": "2026-11-26T23:00:00",
+      "forecast_horizon_hours": 24,
+      "model_name": "naive_baseline_24h",
+      "model_version": "baseline",
+      "model_family": "naive_persistence_24h",
+      "promotion_candidate": false,
+      "selection_status": "RETAIN_BASELINE",
+      "metadata": {
+        "validation_RMSE": 3.459113137089234,
+        "current_observed_value": 3.77,
+        "registered_comparison_model": "wind_speed_sarimax_v1",
+        "comparison_model_prediction": 6.6792,
+        "note": "Naive 24h persistence selected on validation; comparison model not promoted."
+      }
+    },
+    "Wind direction": {
+      "run_id": "run_20261126T181628Z_7506939d",
+      "metric": "Wind direction",
+      "forecast_value": 339.51,
+      "unit": "degrees",
+      "feature_timestamp": "2026-11-25T23:00:00",
+      "target_timestamp": "2026-11-26T23:00:00",
+      "forecast_horizon_hours": 24,
+      "model_name": "weather_multimetric_lstm",
+      "model_version": "1",
+      "model_family": "deep_learning_lstm",
+      "promotion_candidate": true,
+      "selection_status": "EXISTING_CHAMPION",
+      "metadata": {
+        "compass_direction": "NNW",
+        "predicted_sin": -0.2487,
+        "predicted_cos": 0.6654,
+        "validation_vector_RMSE": 0.4228265817621486,
+        "current_observed_degrees": 282.0,
+        "current_observed_compass": "WNW"
+      }
+    }
+  },
+  "alerts": [],
+  "new_alerts_triggered": false,
+  "weather_report": "",
+  "weather_report_source": "",
+  "drift_detected": false,
+  "retrain_triggered": false,
+  "node_statuses": {
+    "forecast_agent": "SUCCESS",
+    "alert_agent": "SUCCESS",
+    "drift_agent": "SUCCESS",
+    "weather_report_agent": "SKIPPED_HOURLY_NO_NEW_ALERT"
+  }
+}
