@@ -125,14 +125,53 @@ jobs:
           python fetch_aqi.py
           python -c '
           from pathlib import Path
+          import numpy as np
           import pandas as pd
+
           p = Path("aqi_data.csv")
           if not p.exists() or p.stat().st_size == 0:
               raise RuntimeError("fetch_aqi.py did not produce aqi_data.csv")
           df = pd.read_csv(p)
           if len(df) == 0:
               raise RuntimeError("aqi_data.csv contains 0 rows")
-          print(f"Verified aqi_data.csv: {len(df)} rows")
+
+          req_cols = ["us_aqi", "pm2_5", "pm10"]
+          missing_cols = [c for c in req_cols if c not in df.columns]
+          if missing_cols:
+              raise RuntimeError(f"aqi_data.csv missing required columns: {missing_cols}")
+
+          invalid_mask = df[req_cols].isna().any(axis=1)
+          valid_positions = np.flatnonzero(~invalid_mask.to_numpy())
+          if len(valid_positions) == 0:
+              raise RuntimeError("aqi_data.csv contains 0 valid non-null rows")
+
+          last_valid_pos = int(valid_positions[-1])
+          if invalid_mask.iloc[: last_valid_pos + 1].any():
+              bad_idx = df.index[invalid_mask.iloc[: last_valid_pos + 1]].tolist()
+              raise RuntimeError(
+                  f"Non-trailing missing AQI values detected at row indices {bad_idx}; aborting."
+              )
+
+          trailing_removed = len(df) - (last_valid_pos + 1)
+          df = df.iloc[: last_valid_pos + 1].copy()
+
+          us_aqi_num = pd.to_numeric(df["us_aqi"], errors="coerce")
+          if us_aqi_num.isna().any() or not np.isfinite(us_aqi_num.to_numpy()).all():
+              raise RuntimeError("Non-numeric or non-finite values detected in us_aqi")
+
+          if not np.all(np.equal(np.mod(us_aqi_num.to_numpy(), 1), 0)):
+              bad_vals = df.loc[np.mod(us_aqi_num.to_numpy(), 1) != 0, "us_aqi"].tolist()
+              raise RuntimeError(
+                  f"Non-integral fractional us_aqi values detected: {bad_vals}; refusing to round."
+              )
+
+          df["us_aqi"] = us_aqi_num.astype("int64")
+          df.to_csv(p, index=False)
+          us_aqi_dtype = df["us_aqi"].dtype
+          print(
+              f"Verified aqi_data.csv: {len(df)} valid rows "
+              f"(trailing_null_rows_removed={trailing_removed}, us_aqi dtype={us_aqi_dtype})"
+          )
           '
 
       - name: Fetch live UV data (fetch_uv.py)
