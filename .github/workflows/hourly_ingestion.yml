@@ -123,31 +123,117 @@ jobs:
       - name: Fetch live AQI data (fetch_aqi.py)
         run: |
           python fetch_aqi.py
-          python -c '
+
+      - name: Validate and normalize AQI data for Hopsworks
+        run: |
+          python - <<'PY'
           from pathlib import Path
+          import numpy as np
           import pandas as pd
-          p = Path("aqi_data.csv")
-          if not p.exists() or p.stat().st_size == 0:
-              raise RuntimeError("fetch_aqi.py did not produce aqi_data.csv")
-          df = pd.read_csv(p)
-          if len(df) == 0:
-              raise RuntimeError("aqi_data.csv contains 0 rows")
-          print(f"Verified aqi_data.csv: {len(df)} rows")
-          '
+
+          path = Path("aqi_data.csv")
+
+          if not path.exists() or path.stat().st_size == 0:
+              raise RuntimeError("aqi_data.csv is missing or empty")
+
+          df = pd.read_csv(path)
+
+          if df.empty:
+              raise RuntimeError("aqi_data.csv contains no records")
+
+          required = ["us_aqi", "pm2_5", "pm10"]
+          missing = [col for col in required if col not in df.columns]
+          if missing:
+              raise RuntimeError(f"Missing required AQI columns: {missing}")
+
+          # Identify incomplete rows. Only trailing incomplete rows may be removed.
+          invalid = df[required].isna().any(axis=1)
+          valid_positions = np.flatnonzero((~invalid).to_numpy())
+
+          if len(valid_positions) == 0:
+              raise RuntimeError("No complete AQI records available")
+
+          last_valid = int(valid_positions[-1])
+
+          if invalid.iloc[:last_valid + 1].any():
+              bad_rows = df.index[invalid.iloc[:last_valid + 1]].tolist()
+              raise RuntimeError(
+                  f"Internal missing AQI records at rows {bad_rows}; refusing upload"
+              )
+
+          removed = len(df) - last_valid - 1
+          df = df.iloc[:last_valid + 1].copy()
+
+          # Validate numeric values without rounding or silently changing data.
+          for col in required:
+              numeric = pd.to_numeric(df[col], errors="coerce")
+
+              if numeric.isna().any() or not np.isfinite(numeric.to_numpy()).all():
+                  raise RuntimeError(f"Invalid numeric values in {col}")
+
+              df[col] = numeric
+
+          # Hopsworks raw_aqi v2 expects us_aqi as bigint.
+          aqi = df["us_aqi"].to_numpy()
+
+          if not np.equal(np.mod(aqi, 1), 0).all():
+              raise RuntimeError("Fractional us_aqi values found; refusing to round")
+
+          df["us_aqi"] = df["us_aqi"].astype("int64")
+
+          # Verify final schema before saving.
+          if df["us_aqi"].dtype != np.dtype("int64"):
+              raise RuntimeError("us_aqi was not converted to int64")
+
+          df.to_csv(path, index=False)
+
+          # Read back and verify the saved CSV preserves integer AQI values.
+          check = pd.read_csv(path)
+
+          if not pd.api.types.is_integer_dtype(check["us_aqi"].dtype):
+              raise RuntimeError("Saved CSV does not preserve integer us_aqi dtype")
+
+          print(f"Valid AQI records: {len(df)}")
+          print(f"Trailing incomplete rows removed: {removed}")
+          print(f"us_aqi dtype before upload: {check['us_aqi'].dtype}")
+          print("AQI schema validation successful")
+          PY
 
       - name: Fetch live UV data (fetch_uv.py)
         run: |
-          python fetch_uv.py
           python -c '
           from pathlib import Path
+          import subprocess, sys, time
           import pandas as pd
+
+          MAX_ATTEMPTS = 3
+          BACKOFF_SECONDS = [15, 30]
           p = Path("uv_data.csv")
-          if not p.exists() or p.stat().st_size == 0:
-              raise RuntimeError("fetch_uv.py did not produce uv_data.csv")
-          df = pd.read_csv(p)
-          if len(df) == 0:
-              raise RuntimeError("uv_data.csv contains 0 rows")
-          print(f"Verified uv_data.csv: {len(df)} rows")
+
+          for attempt in range(1, MAX_ATTEMPTS + 1):
+              p.unlink(missing_ok=True)
+              print(f"[fetch_uv.py] Attempt {attempt}/{MAX_ATTEMPTS}...", flush=True)
+              res = subprocess.run([sys.executable, "fetch_uv.py"])
+              if res.returncode == 0 and p.exists() and p.stat().st_size > 0:
+                  try:
+                      df = pd.read_csv(p)
+                      if len(df) > 0:
+                          print(f"Verified uv_data.csv: {len(df)} rows (succeeded on attempt {attempt})")
+                          sys.exit(0)
+                  except Exception as exc:
+                      print(f"[fetch_uv.py] CSV validation error on attempt {attempt}: {exc}", file=sys.stderr)
+              if attempt < MAX_ATTEMPTS:
+                  wait_s = BACKOFF_SECONDS[attempt - 1]
+                  print(
+                      f"[fetch_uv.py] Attempt {attempt} failed (returncode={res.returncode}). "
+                      f"Retrying in {wait_s}s...",
+                      file=sys.stderr,
+                      flush=True,
+                  )
+                  time.sleep(wait_s)
+
+          print("ERROR: fetch_uv.py failed after 3 attempts. Aborting without fabricated UV data.", file=sys.stderr)
+          sys.exit(1)
           '
 
       - name: Fuse, align, impute, and engineer features (merge_data.py)
