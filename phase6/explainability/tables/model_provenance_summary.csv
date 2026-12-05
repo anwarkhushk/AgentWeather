@@ -1,0 +1,9 @@
+brief_metric,selection_key,selected_model,registry_model,status,validation_RMSE,test_RMSE,explainability_method,top_global_feature
+Air Quality Index (AQI),AQI,LSTM,aqi_lstm v1,EXISTING_CHAMPION,17.6329,14.34471469327121,TF Integrated Gradients + Grouped Permutation Importance,pm2_5
+Temperature,Temperature,SARIMAX,temperature_sarimax v2,EXISTING_CHAMPION,1.1173993238640132,1.0389965528044556,Exact Linear Contribution + Permutation Importance,temperature_2m
+Humidity,Humidity,SARIMAX,humidity_sarimax v1,EXISTING_CHAMPION,13.906492860987983,10.209130973992773,Exact Linear Contribution + Permutation Importance,relative_humidity_2m
+Precipitation (Rain Probability),Rain probability,Random Forest,rain_probability_rf v1,EXISTING_CHAMPION,0.21476239703305788,0.2155982644111132,Saabas Tree-Path Attribution (not TreeSHAP) + PR-AUC Permutation,wind_direction_cos
+Wind (Direction),Wind direction,LSTM,weather_multimetric_lstm v1,EXISTING_CHAMPION,0.4228265817621486,0.4195870576826875,TF Integrated Gradients (sin/cos) + Circular Angular Sensitivity,temperature_2m
+Precipitation,Precipitation,Naive (24h persistence),None (comparison: precipitation_sarimax v1),RETAIN_BASELINE,0.0037918524785738,0.813408360553647,Exact Analytical Identity (100% lag-0 observation),precipitation
+UV,UV,Naive (24h persistence),None (comparison: uv_sarimax v1),RETAIN_BASELINE,0.1203278531172296,0.589879708139439,Exact Analytical Identity (100% lag-0 observation),uv_index
+Wind speed,Wind speed,Naive (24h persistence),None (comparison: wind_speed_sarimax v1),RETAIN_BASELINE,3.459113137089234,3.527719612900244,Exact Analytical Identity (100% lag-0 observation),wind_speed_10m

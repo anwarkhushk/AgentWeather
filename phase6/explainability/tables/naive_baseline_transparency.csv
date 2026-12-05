@@ -1,0 +1,4 @@
+metric,selected_model,formula,status,validation_RMSE,test_RMSE,latest_observed,latest_forecast,phase4_unit,comparison_model_not_selected
+Precipitation,Naive (24-hour persistence baseline),"y_hat(t + 24h) = max(0, precipitation(t))",RETAIN_BASELINE,0.0037918524785738,0.813408360553647,0.0,0.0,mm,precipitation_sarimax v1
+UV,Naive (24-hour persistence baseline),"y_hat(t + 24h) = max(0, uv_index(t))",RETAIN_BASELINE,0.1203278531172296,0.589879708139439,0.0,0.0,UV Index,uv_sarimax v1
+Wind speed,Naive (24-hour persistence baseline),"y_hat(t + 24h) = max(0, wind_speed_10m(t))",RETAIN_BASELINE,3.459113137089234,3.527719612900244,3.77,3.77,m/s,wind_speed_sarimax v1

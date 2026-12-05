@@ -1,0 +1,26 @@
+metric,rank,feature,label,attribution_value,method
+AQI,1,wind_speed_10m,Wind Speed (km/h hist.),-10.947688480958961,"Integrated Gradients (24h net, US AQI)"
+AQI,2,us_aqi,US AQI,-10.439809216744306,"Integrated Gradients (24h net, US AQI)"
+AQI,3,pm10,PM10 (µg/m³),10.072116521087086,"Integrated Gradients (24h net, US AQI)"
+AQI,4,pm2_5,PM2.5 (µg/m³),7.982696368962472,"Integrated Gradients (24h net, US AQI)"
+AQI,5,relative_humidity_2m,Relative Humidity (%),-5.061836456633397,"Integrated Gradients (24h net, US AQI)"
+Temperature,1,temperature_2m,Temperature (°C),-1.3836298996658618,Exact Linear Contribution (°C)
+Temperature,2,month_cos,Month cos,-0.5288754367917435,Exact Linear Contribution (°C)
+Temperature,3,wind_speed_10m,Wind Speed (km/h hist.),0.3174155879159987,Exact Linear Contribution (°C)
+Temperature,4,hour_cos,Hour cos,-0.24281508350069736,Exact Linear Contribution (°C)
+Temperature,5,uv_index,UV Index,-0.19261183038101798,Exact Linear Contribution (°C)
+Humidity,1,month_cos,Month cos,-3.2859300062094086,Exact Linear Contribution (%)
+Humidity,2,hour_cos,Hour cos,3.018075376891769,Exact Linear Contribution (%)
+Humidity,3,relative_humidity_2m,Relative Humidity (%),-1.5893302389700488,Exact Linear Contribution (%)
+Humidity,4,uv_index,UV Index,1.3978544482568391,Exact Linear Contribution (%)
+Humidity,5,month_sin,Month sin,0.9731015136396131,Exact Linear Contribution (%)
+Rain probability,1,pressure_msl,Pressure MSL (hPa),-0.11208929769830106,"Saabas Tree-Path (prob, not TreeSHAP)"
+Rain probability,2,month_cos,Month cos,-0.10394633394852099,"Saabas Tree-Path (prob, not TreeSHAP)"
+Rain probability,3,temperature_2m,Temperature (°C),-0.08286815144892228,"Saabas Tree-Path (prob, not TreeSHAP)"
+Rain probability,4,wind_speed_10m,Wind Speed (km/h hist.),-0.050475735238814226,"Saabas Tree-Path (prob, not TreeSHAP)"
+Rain probability,5,precipitation,Precipitation (mm),-0.03837231835076419,"Saabas Tree-Path (prob, not TreeSHAP)"
+Wind direction,1,month,Month,0.3482770025291502,Integrated Gradients Vector Magnitude
+Wind direction,2,wind_speed_10m,Wind Speed (km/h hist.),0.290022327645216,Integrated Gradients Vector Magnitude
+Wind direction,3,month_cos,Month cos,0.2771077186302118,Integrated Gradients Vector Magnitude
+Wind direction,4,pressure_msl,Pressure MSL (hPa),0.16722815543633548,Integrated Gradients Vector Magnitude
+Wind direction,5,hour_sin,Hour sin,0.1634184469098588,Integrated Gradients Vector Magnitude
