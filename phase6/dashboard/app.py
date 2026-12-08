@@ -198,6 +198,7 @@ def main() -> None:
 
         data_source = ops_bundle.get("data_source", "local_jsonl")
         source_label = ops_bundle.get("source_label", "Local JSONL snapshot")
+        live_source_label = ops_bundle.get("live_source_label", "Local merged_data.csv")
         if data_source == "hopsworks":
             source_pill = pill_html("Hopsworks (read-only)", "ok")
             cache_ttl_txt = "120s"
@@ -213,6 +214,7 @@ def main() -> None:
             f'<div style="margin-bottom:0.4rem;">{source_pill}</div>'
             f"<div>Target (+24h): <strong>{target_ts}</strong></div>"
             f"<div>Run: <code>{run_id_short}</code></div>"
+            f"<div>Observations: <strong>{live_source_label}</strong></div>"
             f"<div>Local files: <strong>{present_count}/{len(avail)}</strong> · TTL {cache_ttl_txt}</div>"
             "</div>",
             unsafe_allow_html=True,
@@ -221,6 +223,7 @@ def main() -> None:
         st.space("small")
         with st.expander("Data sources", icon=":material/database:", expanded=False):
             st.caption(f"Operational source: {source_label}")
+            st.caption(f"Live observations: {live_source_label}")
             for row in avail:
                 tone = "ok" if row["available"] else "warn"
                 state_lbl = "OK" if row["available"] else "Missing"
@@ -236,21 +239,29 @@ def main() -> None:
             str(ops_bundle["fallback_reason"]),
             icon=":material/cloud_off:",
         )
+    elif ops_bundle.get("live_fallback_active") and ops_bundle.get("live_fallback_reason"):
+        st.warning(
+            str(ops_bundle["live_fallback_reason"]),
+            icon=":material/cloud_off:",
+        )
+
+    # Resolve live observations from the shared operational bundle (Hopsworks weather_features v2 or merged_data.csv fallback)
+    bundle_live_df = ops_bundle.get("live_observations")
+    if bundle_live_df is None:
+        bundle_live_df, _ = cached_live_merged()
 
     # Route to selected dashboard section with graceful exception guard
     try:
         if selected_page == "Overview":
-            live_df, _ = cached_live_merged()
             model_meta = cached_model_metadata()
-            render_overview(ops_bundle, live_df, model_meta)
+            render_overview(ops_bundle, bundle_live_df, model_meta)
 
         elif selected_page == "Forecast Analytics":
-            live_df, _ = cached_live_merged()
             model_meta = cached_model_metadata()
             exp_bundle = cached_explainability()
             render_forecast_analytics(
                 ops_bundle=ops_bundle,
-                live_df=live_df,
+                live_df=bundle_live_df,
                 model_meta=model_meta,
                 exp_bundle=exp_bundle,
                 hist_loader_fn=cached_historical,

@@ -248,6 +248,38 @@ def build_wind_compass_chart(
     return fig
 
 
+MAX_ORIGIN_ALIGNMENT_HOURS = 2.0
+MAX_TIMELINE_GAP_HOURS = 48.0
+
+
+def _extract_origin_anchor_value(
+    forecast_entry: dict[str, Any] | None,
+    scale_factor: float = 1.0,
+) -> float | None:
+    """
+    Extract the authoritative observed value at forecast origin `t` from
+    `forecast_entry["metadata"]`, supporting both standard metrics
+    (`current_observed_value`) and Wind direction (`current_observed_degrees`).
+    """
+    if not isinstance(forecast_entry, dict):
+        return None
+    meta = forecast_entry.get("metadata")
+    if not isinstance(meta, dict):
+        return None
+
+    for key in ("current_observed_value", "current_observed_degrees"):
+        raw = meta.get(key)
+        if raw is None:
+            continue
+        try:
+            val = float(raw) * scale_factor
+            if np.isfinite(val):
+                return val
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
 def build_live_timeseries_with_forecast(
     live_df: pd.DataFrame,
     live_col: str,
@@ -255,20 +287,87 @@ def build_live_timeseries_with_forecast(
     unit: str,
     forecast_entry: dict[str, Any] | None,
     scale_factor: float = 1.0,
+    live_source_label: str = "",
 ) -> go.Figure:
     """
     Interactive live-window time series with explicit forecast-origin divider line
     and shaded 24-hour forecast horizon band.
+
+    Safeguards:
+    - Anchors the origin->forecast connector to `forecast_entry["metadata"]["current_observed_value"]`
+      (or `current_observed_degrees`) when available; falls back to `live_df.iloc[-1]` ONLY when
+      `live_df`'s final timestamp aligns with `origin_ts` (within 2 hours).
+    - Omits stale `live_df` history when it ends more than 48 hours before `origin_ts` so
+      outdated local snapshots and live remote forecasts are never stretched across one
+      misleading multi-week blank timeline.
     """
     fig = go.Figure()
-    if not live_df.empty and "timestamp" in live_df.columns and live_col in live_df.columns:
-        y_vals = pd.to_numeric(live_df[live_col], errors="coerce") * scale_factor
+
+    fc_ts = (
+        pd.to_datetime(forecast_entry.get("target_timestamp"), errors="coerce")
+        if isinstance(forecast_entry, dict)
+        else pd.NaT
+    )
+    feat_ts = (
+        pd.to_datetime(forecast_entry.get("feature_timestamp"), errors="coerce")
+        if isinstance(forecast_entry, dict)
+        else pd.NaT
+    )
+    fc_val: float | None = None
+    if isinstance(forecast_entry, dict) and forecast_entry.get("forecast_value") is not None:
+        try:
+            cand = float(forecast_entry["forecast_value"]) * scale_factor
+            if np.isfinite(cand):
+                fc_val = cand
+        except (TypeError, ValueError):
+            fc_val = None
+
+    has_live_series = (
+        isinstance(live_df, pd.DataFrame)
+        and not live_df.empty
+        and "timestamp" in live_df.columns
+        and live_col in live_df.columns
+    )
+    valid_live_df = pd.DataFrame()
+    last_live_ts = pd.NaT
+    last_live_val: float | None = None
+
+    if has_live_series:
+        tmp = live_df[["timestamp", live_col]].copy()
+        tmp["timestamp"] = pd.to_datetime(tmp["timestamp"], errors="coerce")
+        tmp[live_col] = pd.to_numeric(tmp[live_col], errors="coerce") * scale_factor
+        tmp = tmp.dropna(subset=["timestamp"]).sort_values("timestamp")
+        if not tmp.empty:
+            valid_live_df = tmp
+            last_live_ts = tmp["timestamp"].iloc[-1]
+            non_na_vals = tmp.dropna(subset=[live_col])
+            if not non_na_vals.empty and non_na_vals["timestamp"].iloc[-1] == last_live_ts:
+                last_live_val = float(non_na_vals[live_col].iloc[-1])
+
+    origin_ts = feat_ts if pd.notna(feat_ts) else last_live_ts
+
+    # Determine whether live_df is aligned with origin_ts or stale (>48h behind)
+    gap_hours: float | None = None
+    live_is_stale = False
+    live_aligns_with_origin = False
+    if pd.notna(last_live_ts) and pd.notna(origin_ts):
+        gap_hours = (origin_ts - last_live_ts).total_seconds() / 3600.0
+        live_is_stale = gap_hours > MAX_TIMELINE_GAP_HOURS
+        live_aligns_with_origin = abs(gap_hours) <= MAX_ORIGIN_ALIGNMENT_HOURS
+
+    # Plot observed window ONLY when not stale relative to forecast origin
+    if not valid_live_df.empty and not live_is_stale:
+        obs_name = (
+            f"Observed window ({live_source_label})"
+            if live_source_label
+            else "Observed window"
+        )
         fig.add_trace(
             go.Scatter(
-                x=live_df["timestamp"],
-                y=y_vals,
+                x=valid_live_df["timestamp"],
+                y=valid_live_df[live_col],
                 mode="lines",
-                name="Observed window",
+                name=obs_name,
                 line=dict(color=TEAL, width=2.2),
                 fill="tozeroy",
                 fillcolor="rgba(20, 184, 166, 0.08)",
@@ -276,15 +375,12 @@ def build_live_timeseries_with_forecast(
             )
         )
 
-    if forecast_entry and forecast_entry.get("forecast_value") is not None:
-        fc_ts = pd.to_datetime(forecast_entry.get("target_timestamp"), errors="coerce")
-        feat_ts = pd.to_datetime(forecast_entry.get("feature_timestamp"), errors="coerce")
-        fc_val = float(forecast_entry["forecast_value"]) * scale_factor
+    # Resolve origin anchor value: prefer forecast metadata; fall back to live_df ONLY if aligned
+    anchor_val = _extract_origin_anchor_value(forecast_entry, scale_factor=scale_factor)
+    if anchor_val is None and live_aligns_with_origin and last_live_val is not None:
+        anchor_val = last_live_val
 
-        origin_ts = feat_ts if pd.notna(feat_ts) else (
-            live_df["timestamp"].iloc[-1] if not live_df.empty and "timestamp" in live_df.columns else pd.NaT
-        )
-
+    if fc_val is not None:
         # Shaded 24h forecast horizon & clear origin boundary
         if pd.notna(origin_ts) and pd.notna(fc_ts):
             fig.add_vrect(
@@ -306,26 +402,44 @@ def build_live_timeseries_with_forecast(
                 yref="paper",
                 text="Forecast origin (t)",
                 showarrow=False,
-                xanchor="right",
-                xshift=-6,
+                xanchor="right" if (not valid_live_df.empty and not live_is_stale) else "left",
+                xshift=-6 if (not valid_live_df.empty and not live_is_stale) else 6,
                 yshift=-6,
                 font=dict(size=10, color=MUTED_COLOR),
             )
 
-            # Connecting trajectory line from latest observed to t+24h
-            if not live_df.empty and live_col in live_df.columns:
-                last_obs = pd.to_numeric(live_df[live_col].iloc[-1], errors="coerce") * scale_factor
-                if np.isfinite(last_obs):
+            if anchor_val is not None:
+                # If live series was omitted (stale or empty), mark the observed origin point explicitly
+                if valid_live_df.empty or live_is_stale:
                     fig.add_trace(
                         go.Scatter(
-                            x=[origin_ts, fc_ts],
-                            y=[last_obs, fc_val],
-                            mode="lines",
-                            name="24h horizon projection",
-                            line=dict(color=CYAN, width=1.8, dash="dash"),
-                            hoverinfo="skip",
+                            x=[origin_ts],
+                            y=[anchor_val],
+                            mode="markers+text",
+                            name="Observed at origin (t)",
+                            text=[f"{anchor_val:.2f} {unit}  "],
+                            textposition="middle left",
+                            textfont=dict(size=10.5, color=TEAL),
+                            marker=dict(
+                                size=10,
+                                color=TEAL,
+                                symbol="circle",
+                                line=dict(color="#070D19", width=1.5),
+                            ),
+                            hovertemplate="%{y:.2f} " + unit + "<extra>Observed at origin (t)</extra>",
                         )
                     )
+
+                fig.add_trace(
+                    go.Scatter(
+                        x=[origin_ts, fc_ts],
+                        y=[anchor_val, fc_val],
+                        mode="lines",
+                        name="24h horizon projection",
+                        line=dict(color=CYAN, width=1.8, dash="dash"),
+                        hoverinfo="skip",
+                    )
+                )
 
         if pd.notna(fc_ts):
             fig.add_trace(
@@ -347,12 +461,23 @@ def build_live_timeseries_with_forecast(
                 )
             )
 
+    if live_is_stale and pd.notna(last_live_ts):
+        subtitle = (
+            f"Recent observation series omitted (local snapshot ended {last_live_ts.strftime('%Y-%m-%d %H:%M')}); "
+            "showing latest forecast origin and +24h target only"
+        )
+    elif valid_live_df.empty and fc_val is not None:
+        subtitle = "Observation history unavailable; showing latest forecast origin and +24h target only"
+    else:
+        src_note = f"Source: {live_source_label} · " if live_source_label else ""
+        subtitle = f"{src_note}Shaded region separates observed history from the 24-hour-ahead forecast horizon"
+
     fig.update_yaxes(title=f"{metric_label} ({unit})")
     fig.update_xaxes(title="Timestamp (Asia/Karachi)")
     return _apply_saas_layout(
         fig,
         title=f"{metric_label} — live observations & 24-hour forecast",
-        subtitle="Shaded region separates observed history from the 24-hour-ahead forecast horizon",
+        subtitle=subtitle,
         height=390,
         hovermode="x unified",
     )

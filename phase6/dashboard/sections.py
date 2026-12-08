@@ -392,12 +392,22 @@ def render_forecast_analytics(
     selection = model_meta.get("selection") or {}
     promotion = model_meta.get("promotion") or {}
 
+    live_src_lbl = ops_bundle.get("live_source_label", "Local merged_data.csv")
+    live_src_tone = (
+        "ok"
+        if ops_bundle.get("live_data_source") == "hopsworks"
+        else "warn"
+        if ops_bundle.get("live_fallback_active")
+        else "info"
+    )
+
     st.markdown(
         page_header_html(
             eyebrow="Time-series & model governance",
             title="Forecast analytics",
             description="Inspect recent live observations alongside 24-hour-ahead point forecasts, holdout archive ranges, and verified validation model comparisons.",
             pills=[
+                (f"Observations: {live_src_lbl}", live_src_tone),
                 ("Precipitation (mm) & rain probability separated", "info"),
                 ("Naive persistence baselines transparent", "neutral"),
             ],
@@ -492,8 +502,8 @@ def render_forecast_analytics(
     scale = 100.0 if selected_metric == "Rain probability" else 1.0
     unit_for_live = "%" if selected_metric == "Rain probability" else spec["live_unit"]
 
-    if live_df.empty:
-        st.warning("Live observation window (`merged_data.csv`) is unavailable. Showing forecast metadata only.")
+    if live_df.empty and not fc_entry:
+        st.warning("Live observation window and latest forecast are both unavailable.")
     else:
         st.plotly_chart(
             build_live_timeseries_with_forecast(
@@ -503,6 +513,7 @@ def render_forecast_analytics(
                 unit=unit_for_live,
                 forecast_entry=fc_entry,
                 scale_factor=scale,
+                live_source_label=live_src_lbl,
             ),
             width="stretch",
         )

@@ -221,6 +221,20 @@ def _safe_read_csv(path: Path, parse_timestamp: bool = True) -> tuple[pd.DataFra
 HOPSWORKS_FORECAST_LEDGER_FG = ("forecast_ledger", 1)
 HOPSWORKS_AGENT_CALL_LOG_FG = ("agent_call_log", 1)
 HOPSWORKS_DRIFT_LOG_FG = ("drift_log", 1)
+HOPSWORKS_LIVE_FEATURES_FG = ("weather_features", 2)
+
+REQUIRED_LIVE_OBSERVATION_COLUMNS = (
+    "timestamp",
+    "us_aqi",
+    "temperature",
+    "humidity",
+    "precipitation",
+    "rain_probability",
+    "uv_index",
+    "wind_speed",
+    "wind_direction",
+)
+DEFAULT_LIVE_WINDOW_HOURS = 168
 
 
 def _sanitize_error_message(exc: Exception, secrets: list[str | None] | None = None) -> str:
@@ -540,15 +554,61 @@ def reconstruct_remote_shared_state(
     }
 
 
+def normalize_live_observations_df(
+    df: pd.DataFrame,
+    window_hours: int | None = DEFAULT_LIVE_WINDOW_HOURS,
+) -> tuple[pd.DataFrame, str | None]:
+    """
+    Normalize a live observations DataFrame (from Hopsworks `weather_features` v2
+    or local `merged_data.csv`):
+    - Verify required observation columns exist for all 8 dashboard metrics.
+    - Convert UTC/aware timestamps to Asia/Karachi timezone-naive datetime64[ns]
+      so timestamps align consistently with forecast_ledger and merged_data.csv.
+    - Sort chronologically, drop invalid timestamps, and deduplicate by timestamp.
+    - Retain the most recent `window_hours` observation window when requested.
+    """
+    if df is None or df.empty:
+        return pd.DataFrame(), "Live observations DataFrame is empty."
+
+    missing_cols = [c for c in REQUIRED_LIVE_OBSERVATION_COLUMNS if c not in df.columns]
+    if missing_cols:
+        return pd.DataFrame(), f"Missing required live observation column(s): {', '.join(missing_cols)}"
+
+    out = df.copy()
+    ts = pd.to_datetime(out["timestamp"], errors="coerce")
+    if ts.dt.tz is not None:
+        ts = ts.dt.tz_convert("Asia/Karachi").dt.tz_localize(None)
+    out["timestamp"] = ts
+    out = out.dropna(subset=["timestamp"])
+    if out.empty:
+        return pd.DataFrame(), "Live observations contain no valid timestamps."
+
+    out = out.sort_values("timestamp").drop_duplicates(subset=["timestamp"], keep="last").reset_index(drop=True)
+
+    # Ensure numeric metric columns are numeric (preserving real NaNs without fabricating 0s)
+    for col in REQUIRED_LIVE_OBSERVATION_COLUMNS:
+        if col != "timestamp":
+            out[col] = pd.to_numeric(out[col], errors="coerce")
+
+    if window_hours is not None and window_hours > 0 and not out.empty:
+        max_ts = out["timestamp"].iloc[-1]
+        cutoff = max_ts - pd.Timedelta(hours=int(window_hours))
+        out = out[out["timestamp"] >= cutoff].reset_index(drop=True)
+
+    return out, None
+
+
 def load_hopsworks_operational_bundle(
     api_key: str | None = None,
     project_name: str | None = None,
     feature_store: Any = None,
+    storage_dir: Path = PHASE4_STORAGE_DIR,
+    root: Path = PROJECT_ROOT,
 ) -> dict[str, Any]:
     """
-    Read forecast_ledger v1, agent_call_log v1, and drift_log v1 from Hopsworks
-    strictly in READ-ONLY mode (`get_feature_group` + `.read()` only).
-    Never performs writes, mutations, or Feature Group creation.
+    Read forecast_ledger v1, agent_call_log v1, drift_log v1, and weather_features v2
+    from Hopsworks strictly in READ-ONLY mode (`get_feature_group` + `.read()` only),
+    reusing a single Feature Store connection. Never performs writes or FG creation.
     """
     fs = feature_store
     if fs is None:
@@ -584,6 +644,7 @@ def load_hopsworks_operational_bundle(
     ledger_df = _read_fg_df(*HOPSWORKS_FORECAST_LEDGER_FG)
     calls_df = _read_fg_df(*HOPSWORKS_AGENT_CALL_LOG_FG)
     drift_df = _read_fg_df(*HOPSWORKS_DRIFT_LOG_FG)
+    live_raw_df = _read_fg_df(*HOPSWORKS_LIVE_FEATURES_FG)
 
     ledger_records = normalize_forecast_ledger_df(ledger_df)
     call_records, failure_records = normalize_agent_call_log_df(calls_df)
@@ -592,6 +653,27 @@ def load_hopsworks_operational_bundle(
     if not ledger_records and not call_records and not drift_records:
         detail = "; ".join(f"{k}: {v}" for k, v in warnings.items()) or "All three Feature Groups returned 0 rows."
         raise RuntimeError(f"Hopsworks returned no operational records ({detail})")
+
+    # Normalize remote live observations with automatic fallback to local merged_data.csv
+    live_df, live_norm_err = normalize_live_observations_df(live_raw_df)
+    if live_norm_err is None and not live_df.empty:
+        live_data_source = "hopsworks"
+        live_source_label = "Hopsworks weather_features v2 (read-only)"
+        live_fallback_active = False
+        live_fallback_reason = None
+    else:
+        fallback_detail = warnings.get("weather_features") or live_norm_err or "Unavailable"
+        local_live_df, local_live_err = load_live_merged_data(root=root)
+        live_df = local_live_df
+        live_data_source = "local_fallback"
+        live_source_label = "Local merged_data.csv fallback"
+        live_fallback_active = True
+        live_fallback_reason = (
+            f"Hopsworks weather_features v2 unavailable ({fallback_detail}); "
+            f"using local merged_data.csv fallback."
+            if local_live_err is None
+            else f"Hopsworks weather_features v2 unavailable ({fallback_detail}) and local fallback failed ({local_live_err})."
+        )
 
     reconstructed_state = reconstruct_remote_shared_state(
         ledger_records=ledger_records,
@@ -605,6 +687,11 @@ def load_hopsworks_operational_bundle(
         "agent_call_log": call_records,
         "agent_failure_log": failure_records,
         "drift_log": drift_records,
+        "live_observations": live_df,
+        "live_data_source": live_data_source,
+        "live_source_label": live_source_label,
+        "live_fallback_active": live_fallback_active,
+        "live_fallback_reason": live_fallback_reason,
         "warnings": warnings,
         "data_source": "hopsworks",
         "source_label": "Hopsworks Feature Store (read-only)",
@@ -613,13 +700,17 @@ def load_hopsworks_operational_bundle(
     }
 
 
-def load_phase4_operational_bundle(storage_dir: Path = PHASE4_STORAGE_DIR) -> dict[str, Any]:
-    """Load all Phase 4 local operational state and JSONL logs safely."""
+def load_phase4_operational_bundle(
+    storage_dir: Path = PHASE4_STORAGE_DIR,
+    root: Path = PROJECT_ROOT,
+) -> dict[str, Any]:
+    """Load all Phase 4 local operational state, JSONL logs, and local merged_data.csv safely."""
     shared_state, state_err = _safe_read_json(storage_dir / "shared_state.json")
     ledger_records, ledger_err = _safe_read_jsonl(storage_dir / "forecast_ledger.jsonl")
     call_records, call_err = _safe_read_jsonl(storage_dir / "agent_call_log.jsonl")
     failure_records, failure_err = _safe_read_jsonl(storage_dir / "agent_failure_log.jsonl")
     drift_records, drift_err = _safe_read_jsonl(storage_dir / "drift_log.jsonl")
+    live_df, live_err = load_live_merged_data(root=root)
 
     return {
         "shared_state": shared_state,
@@ -627,6 +718,11 @@ def load_phase4_operational_bundle(storage_dir: Path = PHASE4_STORAGE_DIR) -> di
         "agent_call_log": call_records,
         "agent_failure_log": failure_records,
         "drift_log": drift_records,
+        "live_observations": live_df,
+        "live_data_source": "local_csv",
+        "live_source_label": "Local merged_data.csv",
+        "live_fallback_active": False,
+        "live_fallback_reason": live_err,
         "warnings": {
             k: v
             for k, v in {
@@ -650,17 +746,18 @@ def load_operational_bundle_with_fallback(
     project_name: str | None = None,
     storage_dir: Path = PHASE4_STORAGE_DIR,
     feature_store: Any = None,
+    root: Path = PROJECT_ROOT,
 ) -> dict[str, Any]:
     """
     Attempt read-only retrieval from Hopsworks when credentials (or an injected
     feature_store) are supplied; automatically fall back to local Phase 4 JSONL
-    files on missing credentials, missing SDK, or any remote error.
+    files and merged_data.csv on missing credentials, missing SDK, or remote error.
     """
     clean_key = (api_key or "").strip() or None
     clean_project = (project_name or "").strip() or None
 
     if clean_key is None and feature_store is None:
-        local_bundle = load_phase4_operational_bundle(storage_dir)
+        local_bundle = load_phase4_operational_bundle(storage_dir=storage_dir, root=root)
         local_bundle["fallback_reason"] = (
             "HOPSWORKS_API_KEY not configured; reading local phase4_storage/ snapshot."
         )
@@ -671,14 +768,20 @@ def load_operational_bundle_with_fallback(
             api_key=clean_key,
             project_name=clean_project,
             feature_store=feature_store,
+            storage_dir=storage_dir,
+            root=root,
         )
     except Exception as exc:
         reason = _sanitize_error_message(exc, [clean_key])
-        local_bundle = load_phase4_operational_bundle(storage_dir)
+        local_bundle = load_phase4_operational_bundle(storage_dir=storage_dir, root=root)
         local_bundle["data_source"] = "local_fallback"
         local_bundle["source_label"] = "Local JSONL fallback"
         local_bundle["fallback_active"] = True
         local_bundle["fallback_reason"] = f"Hopsworks read unavailable ({reason}); using local phase4_storage/ fallback."
+        local_bundle["live_data_source"] = "local_fallback"
+        local_bundle["live_source_label"] = "Local merged_data.csv fallback"
+        local_bundle["live_fallback_active"] = True
+        local_bundle["live_fallback_reason"] = f"Hopsworks weather_features v2 unavailable ({reason}); using local merged_data.csv."
         return local_bundle
 
 
