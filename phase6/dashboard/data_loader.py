@@ -215,8 +215,402 @@ def _safe_read_csv(path: Path, parse_timestamp: bool = True) -> tuple[pd.DataFra
 
 
 # ---------------------------------------------------------------------------
-# Operational Phase 4 Loaders (Short TTL in Streamlit — never cached forever)
+# Operational Phase 4 Loaders (Hopsworks Read-Only + Automatic Local Fallback)
 # ---------------------------------------------------------------------------
+
+HOPSWORKS_FORECAST_LEDGER_FG = ("forecast_ledger", 1)
+HOPSWORKS_AGENT_CALL_LOG_FG = ("agent_call_log", 1)
+HOPSWORKS_DRIFT_LOG_FG = ("drift_log", 1)
+
+
+def _sanitize_error_message(exc: Exception, secrets: list[str | None] | None = None) -> str:
+    """Return a concise error string guaranteed never to echo secret values."""
+    msg = f"{type(exc).__name__}: {exc}".strip()
+    for secret in secrets or []:
+        if secret and len(secret) >= 4:
+            msg = msg.replace(secret, "[REDACTED]")
+    if len(msg) > 260:
+        msg = msg[:257] + "..."
+    return msg
+
+
+def _parse_json_dict(val: Any) -> dict[str, Any]:
+    if isinstance(val, dict):
+        return dict(val)
+    if val is None or (isinstance(val, float) and not np.isfinite(val)):
+        return {}
+    if isinstance(val, str):
+        stripped = val.strip()
+        if not stripped:
+            return {}
+        try:
+            parsed = json.loads(stripped)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return {}
+
+
+def _to_optional_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        if pd.isna(val):
+            return None
+        num = float(val)
+        return num if np.isfinite(num) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_optional_int(val: Any) -> int | None:
+    num = _to_optional_float(val)
+    return int(round(num)) if num is not None else None
+
+
+def _to_optional_bool(val: Any) -> bool | None:
+    if val is None:
+        return None
+    if isinstance(val, (bool, np.bool_)):
+        return bool(val)
+    try:
+        if pd.isna(val):
+            return None
+    except TypeError:
+        pass
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in {"true", "1", "yes"}:
+            return True
+        if low in {"false", "0", "no"}:
+            return False
+        return None
+    return bool(val)
+
+
+def _to_optional_str(val: Any, default: str | None = None) -> str | None:
+    if val is None:
+        return default
+    try:
+        if pd.isna(val):
+            return default
+    except TypeError:
+        pass
+    text = str(val)
+    return text if text != "" else default
+
+
+def _parse_utc_timestamp(ts_val: Any) -> pd.Timestamp:
+    """Parse any timestamp to UTC for reliable chronological sorting."""
+    if ts_val is None:
+        return pd.Timestamp("1970-01-01T00:00:00Z")
+    try:
+        if pd.isna(ts_val):
+            return pd.Timestamp("1970-01-01T00:00:00Z")
+        ts = pd.to_datetime(ts_val)
+        if ts.tzinfo is None:
+            return ts.tz_localize("Asia/Karachi").tz_convert("UTC")
+        return ts.tz_convert("UTC")
+    except Exception:
+        return pd.Timestamp("1970-01-01T00:00:00Z")
+
+
+def _format_karachi_naive_iso(ts_val: Any) -> str | None:
+    """
+    Normalize forecast origin/target timestamps to Asia/Karachi naive ISO-8601
+    so Hopsworks UTC timestamps align seamlessly with merged_data.csv and local JSONL.
+    """
+    if ts_val is None:
+        return None
+    try:
+        if pd.isna(ts_val):
+            return None
+        ts = pd.to_datetime(ts_val)
+        if ts.tzinfo is not None:
+            ts = ts.tz_convert("Asia/Karachi").tz_localize(None)
+        return ts.isoformat()
+    except Exception:
+        return str(ts_val)
+
+
+def _format_utc_iso(ts_val: Any) -> str | None:
+    """Normalize operational event timestamps to UTC ISO-8601 strings."""
+    if ts_val is None:
+        return None
+    try:
+        if pd.isna(ts_val):
+            return None
+        ts = pd.to_datetime(ts_val)
+        if ts.tzinfo is None:
+            ts = ts.tz_localize("UTC")
+        else:
+            ts = ts.tz_convert("UTC")
+        return ts.isoformat()
+    except Exception:
+        return str(ts_val)
+
+
+def _select_latest_run_id_from_ledger(ledger_records: list[dict[str, Any]]) -> str | None:
+    """Select the newest run_id chronologically by (target_timestamp, feature_timestamp, run_id)."""
+    best_by_run: dict[str, tuple[pd.Timestamp, pd.Timestamp, str]] = {}
+    for rec in ledger_records:
+        if not isinstance(rec, dict):
+            continue
+        run_id = _to_optional_str(rec.get("run_id"))
+        if not run_id:
+            continue
+        tgt_ts = _parse_utc_timestamp(rec.get("target_timestamp"))
+        feat_ts = _parse_utc_timestamp(rec.get("feature_timestamp"))
+        key = (tgt_ts, feat_ts, run_id)
+        prev = best_by_run.get(run_id)
+        if prev is None or key > prev:
+            best_by_run[run_id] = key
+    if not best_by_run:
+        return None
+    return max(best_by_run.keys(), key=lambda rid: best_by_run[rid])
+
+
+def normalize_forecast_ledger_df(df: pd.DataFrame) -> list[dict[str, Any]]:
+    """Normalize a Hopsworks forecast_ledger v1 DataFrame and sort chronologically."""
+    if df is None or df.empty:
+        return []
+    records: list[dict[str, Any]] = []
+    for raw in df.to_dict(orient="records"):
+        run_id = _to_optional_str(raw.get("run_id"))
+        metric = _to_optional_str(raw.get("metric"))
+        if not run_id or not metric:
+            continue
+        rec: dict[str, Any] = {
+            "run_id": run_id,
+            "metric": metric,
+            "forecast_value": _to_optional_float(raw.get("forecast_value")),
+            "unit": _to_optional_str(raw.get("unit"), ""),
+            "feature_timestamp": _format_karachi_naive_iso(raw.get("feature_timestamp")),
+            "target_timestamp": _format_karachi_naive_iso(raw.get("target_timestamp")),
+            "forecast_horizon_hours": _to_optional_int(raw.get("forecast_horizon_hours")),
+            "model_name": _to_optional_str(raw.get("model_name"), ""),
+            "model_version": _to_optional_str(raw.get("model_version"), ""),
+            "model_family": _to_optional_str(raw.get("model_family"), ""),
+            "promotion_candidate": bool(_to_optional_bool(raw.get("promotion_candidate"))),
+            "selection_status": _to_optional_str(raw.get("selection_status"), ""),
+            "metadata": _parse_json_dict(raw.get("metadata")),
+        }
+        records.append(rec)
+
+    records.sort(
+        key=lambda r: (
+            _parse_utc_timestamp(r.get("target_timestamp")),
+            _parse_utc_timestamp(r.get("feature_timestamp")),
+            str(r.get("run_id") or ""),
+            str(r.get("metric") or ""),
+        )
+    )
+    return records
+
+
+def normalize_agent_call_log_df(
+    df: pd.DataFrame,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """
+    Normalize a Hopsworks agent_call_log v1 DataFrame, sort chronologically, and
+    derive the failure/fallback list read-only (`status != 'SUCCESS'`).
+    """
+    if df is None or df.empty:
+        return [], []
+    records: list[dict[str, Any]] = []
+    for raw in df.to_dict(orient="records"):
+        rec: dict[str, Any] = {
+            "run_id": _to_optional_str(raw.get("run_id")),
+            "timestamp": _format_utc_iso(raw.get("timestamp")),
+            "agent_name": _to_optional_str(raw.get("agent_name"), ""),
+            "prompt": _to_optional_str(raw.get("prompt"), ""),
+            "response": _to_optional_str(raw.get("response"), ""),
+            "latency_ms": _to_optional_float(raw.get("latency_ms")),
+            "status": _to_optional_str(raw.get("status"), ""),
+            "error": _to_optional_str(raw.get("error"), ""),
+            "model": _to_optional_str(raw.get("model"), ""),
+        }
+        records.append(rec)
+
+    records.sort(
+        key=lambda r: (
+            _parse_utc_timestamp(r.get("timestamp")),
+            str(r.get("run_id") or ""),
+            str(r.get("agent_name") or ""),
+        )
+    )
+    failures = [r for r in records if str(r.get("status") or "").upper() != "SUCCESS"]
+    return records, failures
+
+
+def normalize_drift_log_df(df: pd.DataFrame) -> list[dict[str, Any]]:
+    """
+    Normalize a Hopsworks drift_log v1 DataFrame, parse `details` JSON, preserve
+    nullable `score` as None (never 0.0), and sort chronologically.
+    """
+    if df is None or df.empty:
+        return []
+    records: list[dict[str, Any]] = []
+    for raw in df.to_dict(orient="records"):
+        rec: dict[str, Any] = {
+            "run_id": _to_optional_str(raw.get("run_id")),
+            "timestamp": _format_utc_iso(raw.get("timestamp")),
+            "metric": _to_optional_str(raw.get("metric"), ""),
+            "drift_type": _to_optional_str(raw.get("drift_type"), ""),
+            "method": _to_optional_str(raw.get("method"), ""),
+            "score": _to_optional_float(raw.get("score")),
+            "threshold": _to_optional_float(raw.get("threshold")),
+            "drift_detected": bool(_to_optional_bool(raw.get("drift_detected"))),
+            "status": _to_optional_str(raw.get("status"), ""),
+            "action_taken": _to_optional_str(raw.get("action_taken"), ""),
+            "details": _parse_json_dict(raw.get("details")),
+        }
+        records.append(rec)
+
+    records.sort(
+        key=lambda r: (
+            _parse_utc_timestamp(r.get("timestamp")),
+            str(r.get("run_id") or ""),
+            str(r.get("drift_type") or ""),
+            str(r.get("metric") or ""),
+        )
+    )
+    return records
+
+
+def reconstruct_remote_shared_state(
+    ledger_records: list[dict[str, Any]],
+    call_records: list[dict[str, Any]],
+    drift_records: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """
+    Reconstruct a read-only shared_state view from Hopsworks operational Feature Groups
+    without fabricating unavailable fields (alerts, node_statuses, run_type, retrain_triggered).
+    """
+    latest_run_id = _select_latest_run_id_from_ledger(ledger_records)
+    if not latest_run_id:
+        return None
+
+    latest_ledger = [r for r in ledger_records if r.get("run_id") == latest_run_id]
+    forecasts = {str(r["metric"]): r for r in latest_ledger if r.get("metric")}
+    sample = latest_ledger[-1]
+
+    run_drifts = [d for d in drift_records if d.get("run_id") == latest_run_id]
+    run_calls = [c for c in call_records if c.get("run_id") == latest_run_id]
+
+    ts_candidates = [
+        _parse_utc_timestamp(x.get("timestamp"))
+        for x in (run_drifts + run_calls)
+        if x.get("timestamp")
+    ]
+    run_timestamp = max(ts_candidates).isoformat() if ts_candidates else None
+
+    matching_reports = [
+        c
+        for c in run_calls
+        if c.get("agent_name") == "weather_report_agent" and str(c.get("response") or "").strip()
+    ]
+    latest_report_call = matching_reports[-1] if matching_reports else None
+
+    drift_detected: bool | None = (
+        any(bool(d.get("drift_detected")) for d in run_drifts) if run_drifts else None
+    )
+
+    return {
+        "run_id": latest_run_id,
+        "run_type": None,
+        "run_timestamp": run_timestamp,
+        "feature_timestamp": sample.get("feature_timestamp"),
+        "target_timestamp": sample.get("target_timestamp"),
+        "forecasts": forecasts,
+        # Alerts, node_statuses, and retrain_triggered are not stored in Hopsworks FGs;
+        # leave as None/{} so the UI never fabricates them.
+        "alerts": None,
+        "new_alerts_triggered": None,
+        "weather_report": str(latest_report_call["response"]).strip() if latest_report_call else "",
+        "weather_report_source": (
+            str(latest_report_call.get("model") or "hopsworks:agent_call_log_v1")
+            if latest_report_call
+            else ""
+        ),
+        "drift_detected": drift_detected,
+        "retrain_triggered": None,
+        "node_statuses": {},
+        "state_source": "hopsworks_feature_store",
+    }
+
+
+def load_hopsworks_operational_bundle(
+    api_key: str | None = None,
+    project_name: str | None = None,
+    feature_store: Any = None,
+) -> dict[str, Any]:
+    """
+    Read forecast_ledger v1, agent_call_log v1, and drift_log v1 from Hopsworks
+    strictly in READ-ONLY mode (`get_feature_group` + `.read()` only).
+    Never performs writes, mutations, or Feature Group creation.
+    """
+    fs = feature_store
+    if fs is None:
+        if not api_key:
+            raise ValueError("HOPSWORKS_API_KEY is required for remote Hopsworks retrieval.")
+        import hopsworks
+
+        login_kwargs: dict[str, Any] = {
+            "api_key_value": api_key,
+            "engine": "python",
+        }
+        if project_name:
+            login_kwargs["project"] = project_name
+        project = hopsworks.login(**login_kwargs)
+        fs = project.get_feature_store()
+        if fs is None:
+            raise RuntimeError("Hopsworks login did not return a valid Feature Store handle.")
+
+    warnings: dict[str, str] = {}
+
+    def _read_fg_df(fg_name: str, fg_version: int) -> pd.DataFrame:
+        try:
+            fg = fs.get_feature_group(name=fg_name, version=fg_version)
+            if fg is None:
+                warnings[fg_name] = f"Feature Group '{fg_name}' v{fg_version} was not found."
+                return pd.DataFrame()
+            df = fg.read()
+            return df if isinstance(df, pd.DataFrame) else pd.DataFrame()
+        except Exception as exc:
+            warnings[fg_name] = _sanitize_error_message(exc, [api_key])
+            return pd.DataFrame()
+
+    ledger_df = _read_fg_df(*HOPSWORKS_FORECAST_LEDGER_FG)
+    calls_df = _read_fg_df(*HOPSWORKS_AGENT_CALL_LOG_FG)
+    drift_df = _read_fg_df(*HOPSWORKS_DRIFT_LOG_FG)
+
+    ledger_records = normalize_forecast_ledger_df(ledger_df)
+    call_records, failure_records = normalize_agent_call_log_df(calls_df)
+    drift_records = normalize_drift_log_df(drift_df)
+
+    if not ledger_records and not call_records and not drift_records:
+        detail = "; ".join(f"{k}: {v}" for k, v in warnings.items()) or "All three Feature Groups returned 0 rows."
+        raise RuntimeError(f"Hopsworks returned no operational records ({detail})")
+
+    reconstructed_state = reconstruct_remote_shared_state(
+        ledger_records=ledger_records,
+        call_records=call_records,
+        drift_records=drift_records,
+    )
+
+    return {
+        "shared_state": reconstructed_state,
+        "forecast_ledger": ledger_records,
+        "agent_call_log": call_records,
+        "agent_failure_log": failure_records,
+        "drift_log": drift_records,
+        "warnings": warnings,
+        "data_source": "hopsworks",
+        "source_label": "Hopsworks Feature Store (read-only)",
+        "fallback_active": False,
+        "fallback_reason": None,
+    }
 
 
 def load_phase4_operational_bundle(storage_dir: Path = PHASE4_STORAGE_DIR) -> dict[str, Any]:
@@ -244,26 +638,74 @@ def load_phase4_operational_bundle(storage_dir: Path = PHASE4_STORAGE_DIR) -> di
             }.items()
             if v is not None
         },
+        "data_source": "local_jsonl",
+        "source_label": "Local JSONL snapshot",
+        "fallback_active": False,
+        "fallback_reason": None,
     }
+
+
+def load_operational_bundle_with_fallback(
+    api_key: str | None = None,
+    project_name: str | None = None,
+    storage_dir: Path = PHASE4_STORAGE_DIR,
+    feature_store: Any = None,
+) -> dict[str, Any]:
+    """
+    Attempt read-only retrieval from Hopsworks when credentials (or an injected
+    feature_store) are supplied; automatically fall back to local Phase 4 JSONL
+    files on missing credentials, missing SDK, or any remote error.
+    """
+    clean_key = (api_key or "").strip() or None
+    clean_project = (project_name or "").strip() or None
+
+    if clean_key is None and feature_store is None:
+        local_bundle = load_phase4_operational_bundle(storage_dir)
+        local_bundle["fallback_reason"] = (
+            "HOPSWORKS_API_KEY not configured; reading local phase4_storage/ snapshot."
+        )
+        return local_bundle
+
+    try:
+        return load_hopsworks_operational_bundle(
+            api_key=clean_key,
+            project_name=clean_project,
+            feature_store=feature_store,
+        )
+    except Exception as exc:
+        reason = _sanitize_error_message(exc, [clean_key])
+        local_bundle = load_phase4_operational_bundle(storage_dir)
+        local_bundle["data_source"] = "local_fallback"
+        local_bundle["source_label"] = "Local JSONL fallback"
+        local_bundle["fallback_active"] = True
+        local_bundle["fallback_reason"] = f"Hopsworks read unavailable ({reason}); using local phase4_storage/ fallback."
+        return local_bundle
 
 
 def extract_latest_forecasts(bundle: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     """
-    Extract the latest forecast dictionary per metric from shared_state.json,
-    falling back read-only to the newest run in forecast_ledger.jsonl if needed.
-    Never fabricates forecasts.
+    Extract the latest forecast dictionary per metric from shared_state (local or
+    Hopsworks-reconstructed), falling back read-only to the chronologically newest
+    run in forecast_ledger if needed. Never fabricates forecasts.
     """
     state = bundle.get("shared_state")
+    data_source = bundle.get("data_source", "local_jsonl")
     if isinstance(state, dict) and isinstance(state.get("forecasts"), dict) and state["forecasts"]:
+        source_desc = (
+            "hopsworks:forecast_ledger_v1"
+            if data_source == "hopsworks" or state.get("state_source") == "hopsworks_feature_store"
+            else "phase4_storage/shared_state.json"
+        )
         meta = {
-            "source": "phase4_storage/shared_state.json",
+            "source": source_desc,
+            "data_source": data_source,
             "run_id": state.get("run_id"),
             "run_type": state.get("run_type"),
             "run_timestamp": state.get("run_timestamp"),
             "feature_timestamp": state.get("feature_timestamp"),
             "target_timestamp": state.get("target_timestamp"),
-            "node_statuses": state.get("node_statuses", {}),
-            "alerts": state.get("alerts", []),
+            "node_statuses": state.get("node_statuses") or {},
+            "alerts": state.get("alerts"),
             "new_alerts_triggered": state.get("new_alerts_triggered"),
             "drift_detected": state.get("drift_detected"),
             "retrain_triggered": state.get("retrain_triggered"),
@@ -271,20 +713,25 @@ def extract_latest_forecasts(bundle: dict[str, Any]) -> tuple[dict[str, dict[str
         return state["forecasts"], meta
 
     ledger = bundle.get("forecast_ledger", [])
-    if ledger:
-        latest_run_id = ledger[-1].get("run_id")
+    latest_run_id = _select_latest_run_id_from_ledger(ledger)
+    if latest_run_id:
         latest_entries = [r for r in ledger if r.get("run_id") == latest_run_id]
-        forecasts = {str(r["metric"]): r for r in latest_entries if "metric" in r}
-        first = latest_entries[0] if latest_entries else {}
+        forecasts = {str(r["metric"]): r for r in latest_entries if r.get("metric")}
+        first = latest_entries[-1] if latest_entries else {}
         meta = {
-            "source": "phase4_storage/forecast_ledger.jsonl (latest run fallback)",
+            "source": (
+                "hopsworks:forecast_ledger_v1"
+                if data_source == "hopsworks"
+                else "phase4_storage/forecast_ledger.jsonl (latest run fallback)"
+            ),
+            "data_source": data_source,
             "run_id": latest_run_id,
             "run_type": None,
             "run_timestamp": None,
             "feature_timestamp": first.get("feature_timestamp"),
             "target_timestamp": first.get("target_timestamp"),
             "node_statuses": {},
-            "alerts": [],
+            "alerts": None,
             "new_alerts_triggered": None,
             "drift_detected": None,
             "retrain_triggered": None,
@@ -293,13 +740,14 @@ def extract_latest_forecasts(bundle: dict[str, Any]) -> tuple[dict[str, dict[str
 
     return {}, {
         "source": "unavailable",
+        "data_source": data_source,
         "run_id": None,
         "run_type": None,
         "run_timestamp": None,
         "feature_timestamp": None,
         "target_timestamp": None,
         "node_statuses": {},
-        "alerts": [],
+        "alerts": None,
         "new_alerts_triggered": None,
         "drift_detected": None,
         "retrain_triggered": None,
@@ -309,19 +757,23 @@ def extract_latest_forecasts(bundle: dict[str, Any]) -> tuple[dict[str, dict[str
 def extract_weather_report(bundle: dict[str, Any]) -> dict[str, Any]:
     """
     Resolve the news-style weather report strictly from stored Phase 4 outputs:
-    1. Prefer non-empty `shared_state.json["weather_report"]`.
+    1. Prefer non-empty `shared_state["weather_report"]`.
     2. Otherwise surface the most recent recorded `weather_report_agent` response
-       from `agent_call_log.jsonl`, explicitly noting its provenance and why the
-       latest hourly shared_state had an empty report.
+       from `agent_call_log`, explicitly noting its provenance.
     Never fabricates report prose.
     """
     state = bundle.get("shared_state") or {}
+    is_remote = bundle.get("data_source") == "hopsworks"
     state_report = str(state.get("weather_report") or "").strip()
     if state_report:
         return {
             "available": True,
             "text": state_report,
-            "source_label": "Latest Shared State (phase4_storage/shared_state.json)",
+            "source_label": (
+                "Hopsworks Feature Store (agent_call_log v1)"
+                if is_remote
+                else "Latest Shared State (phase4_storage/shared_state.json)"
+            ),
             "report_source": state.get("weather_report_source") or "shared_state",
             "run_id": state.get("run_id"),
             "timestamp": state.get("run_timestamp"),
@@ -337,19 +789,32 @@ def extract_weather_report(bundle: dict[str, Any]) -> dict[str, Any]:
         if c.get("agent_name") == "weather_report_agent" and str(c.get("response") or "").strip()
     ]
     if report_calls:
-        latest = report_calls[-1]
+        # Select strictly by newest timestamp (safe for both Hopsworks and local JSONL)
+        latest = max(
+            report_calls,
+            key=lambda c: (_parse_utc_timestamp(c.get("timestamp")), str(c.get("run_id") or "")),
+        )
         node_status = (state.get("node_statuses") or {}).get("weather_report_agent")
+        log_origin = (
+            "Hopsworks `agent_call_log` v1"
+            if is_remote
+            else "`agent_call_log.jsonl`"
+        )
         note = (
             f"Latest hourly state ({state.get('run_id', 'unknown')}) reported "
             f"`weather_report_agent = {node_status}` (hourly runs without new alerts skip report "
-            "regeneration). Displaying the most recent recorded weather report from `agent_call_log.jsonl`."
+            f"regeneration). Displaying the most recent recorded weather report from {log_origin}."
             if node_status
-            else "Displaying the most recent recorded weather report from `agent_call_log.jsonl`."
+            else f"Displaying the most recent recorded weather report from {log_origin}."
         )
         return {
             "available": True,
             "text": str(latest["response"]).strip(),
-            "source_label": "Latest Recorded Call (phase4_storage/agent_call_log.jsonl)",
+            "source_label": (
+                "Hopsworks Feature Store (agent_call_log v1)"
+                if is_remote
+                else "Latest Recorded Call (phase4_storage/agent_call_log.jsonl)"
+            ),
             "report_source": latest.get("model") or "recorded_agent_call",
             "run_id": latest.get("run_id"),
             "timestamp": latest.get("timestamp"),
@@ -368,7 +833,7 @@ def extract_weather_report(bundle: dict[str, Any]) -> dict[str, Any]:
         "timestamp": state.get("run_timestamp"),
         "target_timestamp": state.get("target_timestamp"),
         "status": (state.get("node_statuses") or {}).get("weather_report_agent", "UNAVAILABLE"),
-        "note": "No weather report text is recorded in shared_state.json or agent_call_log.jsonl.",
+        "note": "No weather report text is recorded in the active operational data source.",
     }
 
 

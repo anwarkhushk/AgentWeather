@@ -54,20 +54,27 @@ pip install -r phase6/dashboard/requirements.txt
 streamlit run phase6/dashboard/app.py
 ```
 
-No API keys, `.env` secrets, or Hopsworks credentials are required.
+- **Local snapshot mode (no credentials required):** If `HOPSWORKS_API_KEY` is not set, the dashboard automatically loads local `phase4_storage/*.json(l)` files with zero external network calls.
+- **Optional Hopsworks read-only mode:** Export `HOPSWORKS_API_KEY` (and optionally `HOPSWORKS_PROJECT`) in your shell or add them to an untracked local `.streamlit/secrets.toml` to retrieve `forecast_ledger` v1, `agent_call_log` v1, and `drift_log` v1 read-only from Hopsworks Feature Store. If Hopsworks is unreachable or the SDK is absent, the dashboard automatically falls back to local `phase4_storage/` files and shows a visible fallback banner.
 
 ---
 
 ## Deployment to Streamlit Community Cloud (Free Tier)
 
-1. Push the repository (including `phase6/dashboard/`, `phase6/eda/`, `phase6/explainability/`, `phase4_storage/`, `multimetric_results/`, and `merged_data.csv`) to GitHub.
+1. Push the repository (including `phase6/dashboard/`, `phase6/eda/`, `phase6/explainability/`, `phase4_storage/`, `multimetric_results/`, and `merged_data.csv`) to GitHub. **Never commit `.streamlit/secrets.toml` or any API keys.**
 2. Open [share.streamlit.io](https://share.streamlit.io) and click **New app**.
 3. Configure the deployment:
    - **Repository:** `<your-github-username>/AgentWeather`
    - **Branch:** `main` (or your Phase 6 branch)
    - **Main file path:** `phase6/dashboard/app.py`
-   - **Advanced settings → Python version:** `3.10` or `3.11`
-   - **Secrets:** Leave empty (no API keys required).
+   - **Advanced settings → Python version:** `3.10` (matches `hopsworks[python]==5.2.3` validated in `requirements-ci.txt`).
+   - **Secrets (optional — enables live read-only Hopsworks Feature Store telemetry):**
+     ```toml
+     HOPSWORKS_API_KEY = "your_hopsworks_api_key"
+     # Optional if your account has multiple projects:
+     # HOPSWORKS_PROJECT = "your_hopsworks_project_name"
+     ```
+     Leave Secrets empty to run strictly from repository local JSONL snapshots.
 4. **Dependencies resolution:** Streamlit Community Cloud automatically detects `phase6/dashboard/requirements.txt` alongside `app.py` (when `Main file path` is `phase6/dashboard/app.py`). Root `requirements.txt` and `requirements-ci.txt` do not need to be modified.
 5. **Optional large CSVs:** The dashboard remains fully functional even if large optional historical CSVs (`testing_data.csv`, `multi_metric_testing_data.csv`, `historical_auxiliary_data.csv`) are omitted or Git-ignored; only `phase4_storage/`, `merged_data.csv`, `multimetric_results/`, `phase6/eda/`, and `phase6/explainability/` are needed for full core functionality.
 
@@ -75,15 +82,17 @@ No API keys, `.env` secrets, or Hopsworks credentials are required.
 
 ## Caching Policy
 
-- **Operational data** (`phase4_storage/*` and `merged_data.csv`): `@st.cache_data(ttl=30)` plus a sidebar **Refresh Operational Data** button so mutable logs are never cached indefinitely.
+- **Hopsworks read-only operational bundle** (`forecast_ledger` v1, `agent_call_log` v1, `drift_log` v1): `@st.cache_data(ttl=120)` plus a sidebar **Refresh operational data** button.
+- **Local operational files** (`phase4_storage/*` and `merged_data.csv`): `@st.cache_data(ttl=30)` so mutable runtime files are never cached indefinitely.
 - **Static historical & Phase 6 precomputed artifacts** (`phase6/eda/`, `phase6/explainability/`, `multimetric_results/`, holdout CSVs): `@st.cache_data(ttl=300)`.
 
 ---
 
-## Known Limitations
+## Known Limitations & Read-Only Security Guarantees
 
-- **Strictly Read-Only Snapshot:** The dashboard displays stored repository files and Phase 4 logs; it does not trigger live Hopsworks queries, model inference, drift checks, LLM calls, or retraining.
-- **Hourly Weather Report Behavior:** Phase 4 hourly runs with no new alerts set `shared_state.json["weather_report"] = ""` (`SKIPPED_HOURLY_NO_NEW_ALERT`). In that case, Overview surfaces the latest recorded `weather_report_agent` output from `agent_call_log.jsonl` with an explicit provenance label rather than fabricating a report.
+- **Strictly Read-Only Integration:** Remote Hopsworks retrieval uses `get_feature_group(...)` and `.read()` exclusively — it never calls `insert()`, `get_or_create_feature_group()`, model training, drift detection, or LLM APIs, and never prints or displays API keys.
+- **Reconstructed Remote State:** Hopsworks stores `forecast_ledger` v1, `agent_call_log` v1, and `drift_log` v1, but does not have a dedicated `shared_state` or `alerts` Feature Group. When reading from Hopsworks, the latest forecast state is reconstructed chronologically from the newest `run_id` without fabricating `alerts`, `node_statuses`, `run_type`, or `retrain_triggered` (labeled `Unavailable` / `local-only`).
+- **Hourly Weather Report Behavior:** Phase 4 hourly runs with no new alerts set `shared_state.json["weather_report"] = ""` (`SKIPPED_HOURLY_NO_NEW_ALERT`). In that case, Overview surfaces the latest recorded `weather_report_agent` output from `agent_call_log` with an explicit provenance label rather than fabricating a report.
 - **Wind-Speed Unit Difference (Documented Without Modifying Phase 4):** Live OpenWeatherMap `wind_speed` (`merged_data.csv`) is in `m/s` (mean `3.74 m/s`), while historical Open-Meteo `wind_speed_10m` is in `km/h` (test mean `11.08 km/h`). Units are explicitly labeled on all views and noted in Drift Monitoring and Explainability.
 - **Rain Probability Attribution Method:** Rain probability RF local/global contributions use **Saabas tree-path attribution** (exact additive per-prediction path decomposition, **not** exact TreeSHAP) paired with PR-AUC permutation importance.
 - **Zero vs. Unavailable:** Genuine zero readings (`0.00 mm` dry hour, `0.00` night UV) are formatted numerically, while missing/unrecorded fields (e.g., `model_drift` `score: null` awaiting 24h actuals) are explicitly labeled `Unavailable`.

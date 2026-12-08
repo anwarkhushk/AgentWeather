@@ -5,3 +5,4 @@ plotly>=5.22.0,<6.0.0
 pandas>=2.1.0,<3.0.0
 numpy>=1.26.0,<3.0.0
 pillow>=10.0.0,<12.0.0
+hopsworks[python]==5.2.3

@@ -109,12 +109,23 @@ def render_overview(
     target_ts = _fmt_ts(meta.get("target_timestamp"))
     run_id = meta.get("run_id") or "Unavailable"
 
-    alerts = meta.get("alerts") or []
-    alert_pill = (
-        (f"{len(alerts)} active alert(s)", "error")
-        if alerts
-        else ("0 active alerts", "ok")
+    alerts = meta.get("alerts")
+    if alerts is None:
+        alert_pill = ("Alerts: local-only", "neutral")
+    elif alerts:
+        alert_pill = (f"{len(alerts)} active alert(s)", "error")
+    else:
+        alert_pill = ("0 active alerts", "ok")
+
+    source_lbl = ops_bundle.get("source_label", "Local JSONL snapshot")
+    source_tone = (
+        "ok"
+        if ops_bundle.get("data_source") == "hopsworks"
+        else "warn"
+        if ops_bundle.get("fallback_active")
+        else "info"
     )
+
     drift_flag = meta.get("drift_detected")
     drift_pill = (
         ("Drift triggered", "error")
@@ -130,6 +141,7 @@ def render_overview(
             title="Weather & air quality overview",
             description="24-hour-ahead forecasts across all six meteorological and air-quality metrics, synthesized with verified Phase 3 models and Phase 4 agentic monitoring.",
             pills=[
+                (f"Source: {source_lbl}", source_tone),
                 (f"Observed origin: {feat_ts}", "neutral"),
                 (f"Target (+24h): {target_ts}", "info"),
                 alert_pill,
@@ -260,8 +272,17 @@ def render_overview(
             width="stretch",
         )
 
-        # Calm / Prominent Hazard Alert Panel
-        if alerts:
+        # Calm / Prominent Hazard Alert Panel (never fabricate alerts when source is Hopsworks-only)
+        if alerts is None:
+            st.markdown(
+                notice_html(
+                    "Alert records not stored in Hopsworks",
+                    "Hopsworks Feature Groups store forecast_ledger, agent_call_log, and drift_log. Hazard alert lists are persisted in local shared_state.json and are not fabricated in remote-only mode.",
+                    tone="info",
+                ),
+                unsafe_allow_html=True,
+            )
+        elif alerts:
             for al in alerts:
                 st.markdown(
                     notice_html(
@@ -1169,12 +1190,22 @@ def render_agent_activity(ops_bundle: dict[str, Any]) -> None:
     failures = ops_bundle.get("agent_failure_log") or []
     warnings = ops_bundle.get("warnings") or {}
 
+    source_lbl = ops_bundle.get("source_label", "Local JSONL snapshot")
+    source_tone = (
+        "ok"
+        if ops_bundle.get("data_source") == "hopsworks"
+        else "warn"
+        if ops_bundle.get("fallback_active")
+        else "info"
+    )
+
     st.markdown(
         page_header_html(
             eyebrow="Phase 4 LangGraph telemetry · read-only",
             title="Agent activity & forecast ledger",
-            description="Operational execution status across the four LangGraph agents, LLM call and fallback logs, hazard alerts, and persisted forecast ledger entries.",
+            description="Operational execution status across the LangGraph agents, LLM call and fallback logs, hazard alerts, and persisted forecast ledger entries.",
             pills=[
+                (f"Source: {source_lbl}", source_tone),
                 (f"Latest run: {state.get('run_id') or 'Unavailable'}", "info"),
                 (f"Type: {state.get('run_type') or 'Unavailable'}", "neutral"),
                 (f"Logged: {_fmt_ts(state.get('run_timestamp'))}", "neutral"),
@@ -1189,14 +1220,14 @@ def render_agent_activity(ops_bundle: dict[str, Any]) -> None:
 
     unique_runs = len({r.get("run_id") for r in ledger if r.get("run_id")})
     success_calls = sum(1 for c in calls if str(c.get("status", "")).upper() == "SUCCESS")
-    alerts = state.get("alerts") or []
+    alerts = state.get("alerts")
 
     c1, c2, c3, c4, c5 = st.columns(5)
     c1.metric("Ledger forecasts", f"{len(ledger):,}")
     c2.metric("Recorded runs", f"{unique_runs:,}")
     c3.metric("Logged LLM calls", f"{len(calls):,}")
     c4.metric("Fallback / failed calls", f"{len(failures):,}", help=f"Pure LLM successes: {success_calls}")
-    c5.metric("Active alerts", f"{len(alerts):,}")
+    c5.metric("Active alerts", "Unavailable" if alerts is None else f"{len(alerts):,}")
 
     # Visual 4-Node LangGraph Execution Pipeline Strip
     node_statuses = state.get("node_statuses") or {}
@@ -1218,11 +1249,12 @@ def render_agent_activity(ops_bundle: dict[str, Any]) -> None:
         st.plotly_chart(build_agent_activity_timeline_chart(ledger, calls), width="stretch")
 
     # Alerts & LLM Logs Tabs
+    alerts_tab_label = "Alerts (unavailable)" if alerts is None else f"Alerts ({len(alerts)})"
     t_calls, t_ledger, t_alerts = st.tabs(
         [
             f"LLM & fallback logs ({len(calls)})",
             f"Forecast ledger ({len(ledger)})",
-            f"Alerts ({len(alerts)})",
+            alerts_tab_label,
         ]
     )
 
@@ -1306,7 +1338,16 @@ def render_agent_activity(ops_bundle: dict[str, Any]) -> None:
             st.dataframe(filt, width="stretch", hide_index=True)
 
     with t_alerts:
-        if alerts:
+        if alerts is None:
+            st.markdown(
+                notice_html(
+                    "Alerts unavailable from remote Feature Groups",
+                    "Hopsworks Feature Groups store forecast_ledger, agent_call_log, and drift_log. Alert lists are only stored in local phase4_storage/shared_state.json and are never fabricated.",
+                    tone="info",
+                ),
+                unsafe_allow_html=True,
+            )
+        elif alerts:
             st.dataframe(pd.DataFrame(alerts), width="stretch", hide_index=True)
         else:
             st.markdown(
@@ -1329,12 +1370,27 @@ def render_drift_monitoring(ops_bundle: dict[str, Any]) -> None:
     drift_records = ops_bundle.get("drift_log") or []
     drift_df = flatten_drift_records(drift_records)
 
+    source_lbl = ops_bundle.get("source_label", "Local JSONL snapshot")
+    source_tone = (
+        "ok"
+        if ops_bundle.get("data_source") == "hopsworks"
+        else "warn"
+        if ops_bundle.get("fallback_active")
+        else "info"
+    )
+    drift_origin_name = (
+        "Hopsworks `drift_log` v1"
+        if ops_bundle.get("data_source") == "hopsworks"
+        else "phase4_storage/drift_log.jsonl"
+    )
+
     st.markdown(
         page_header_html(
             eyebrow="Statistical & model monitoring · read-only",
             title="Drift monitoring",
-            description="Recorded data-drift and model-drift checks from phase4_storage/drift_log.jsonl. Strictly read-only — never executes live drift detection or modifies stored logs.",
+            description=f"Recorded data-drift and model-drift checks from {drift_origin_name}. Strictly read-only — never executes live drift detection or modifies stored logs.",
             pills=[
+                (f"Source: {source_lbl}", source_tone),
                 ("Recorded telemetry only", "info"),
                 ("Dual-threshold data drift", "neutral"),
             ],
@@ -1364,8 +1420,8 @@ def render_drift_monitoring(ops_bundle: dict[str, Any]) -> None:
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Triggered drift events", f"{triggered_count}", help="Entries with drift_detected == True across all logged runs")
     c2.metric("Recorded checks", f"{len(drift_df):,}", help=f"Across {len(unique_runs)} logged pipeline run(s)")
-    c3.metric("Shared state drift_detected", str(state.get("drift_detected", "Unavailable")))
-    c4.metric("Shared state retrain_triggered", str(state.get("retrain_triggered", "Unavailable")))
+    c3.metric("Latest run drift_detected", "Unavailable" if state.get("drift_detected") is None else str(state.get("drift_detected")))
+    c4.metric("Shared state retrain_triggered", "Unavailable" if state.get("retrain_triggered") is None else str(state.get("retrain_triggered")))
 
     st.markdown(
         notice_html(

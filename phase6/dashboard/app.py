@@ -11,6 +11,7 @@ Compatible with free Streamlit Community Cloud hosting:
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ from data_loader import (
     load_historical_dataset,
     load_live_merged_data,
     load_model_selection_metadata,
+    load_operational_bundle_with_fallback,
     load_phase4_operational_bundle,
 )
 from sections import (
@@ -53,16 +55,67 @@ st.markdown(PREMIUM_THEME_CSS, unsafe_allow_html=True)
 
 
 # ---------------------------------------------------------------------------
+# Secure credential resolution (never logged, displayed, or exposed)
+# Priority: Streamlit Secrets (`st.secrets`) -> Environment Variables
+# ---------------------------------------------------------------------------
+
+
+def _resolve_hopsworks_credentials() -> tuple[str | None, str | None]:
+    """Read optional Hopsworks credentials securely without raising if secrets.toml is absent."""
+    api_key: str | None = None
+    project_name: str | None = None
+
+    try:
+        secrets_obj = st.secrets
+        if "HOPSWORKS_API_KEY" in secrets_obj:
+            api_key = str(secrets_obj["HOPSWORKS_API_KEY"]).strip() or None
+        elif "hopsworks" in secrets_obj and "api_key" in secrets_obj["hopsworks"]:
+            api_key = str(secrets_obj["hopsworks"]["api_key"]).strip() or None
+
+        if "HOPSWORKS_PROJECT" in secrets_obj:
+            project_name = str(secrets_obj["HOPSWORKS_PROJECT"]).strip() or None
+        elif "hopsworks" in secrets_obj and "project" in secrets_obj["hopsworks"]:
+            project_name = str(secrets_obj["hopsworks"]["project"]).strip() or None
+    except Exception:
+        # Missing secrets.toml locally is expected; fall back to environment variables
+        pass
+
+    if not api_key:
+        api_key = os.getenv("HOPSWORKS_API_KEY", "").strip() or None
+    if not project_name:
+        project_name = os.getenv("HOPSWORKS_PROJECT", "").strip() or None
+
+    return api_key, project_name
+
+
+# ---------------------------------------------------------------------------
 # Tiered caching:
-# - Operational Phase 4 logs & live merged_data.csv use short TTL (30s) so
-#   mutable runtime files are never cached indefinitely.
+# - Remote Hopsworks read-only Feature Store bundle uses 120s TTL so live cloud
+#   updates stay fresh without overloading Hopsworks on every widget rerun.
+# - Local operational JSONL & merged_data.csv use 30s TTL.
 # - Static historical archives & Phase 6 precomputed EDA/XAI artifacts use 300s TTL.
 # ---------------------------------------------------------------------------
 
 
+@st.cache_data(ttl=120, show_spinner=False)
+def _cached_hopsworks_ops() -> dict[str, Any]:
+    api_key, project_name = _resolve_hopsworks_credentials()
+    return load_operational_bundle_with_fallback(
+        api_key=api_key,
+        project_name=project_name,
+    )
+
+
 @st.cache_data(ttl=30, show_spinner=False)
-def cached_phase4_ops() -> dict[str, Any]:
+def _cached_local_ops() -> dict[str, Any]:
     return load_phase4_operational_bundle()
+
+
+def cached_phase4_ops() -> dict[str, Any]:
+    api_key, _ = _resolve_hopsworks_credentials()
+    if api_key:
+        return _cached_hopsworks_ops()
+    return _cached_local_ops()
 
 
 @st.cache_data(ttl=30, show_spinner=False)
@@ -132,7 +185,8 @@ def main() -> None:
             icon=":material/refresh:",
             width="stretch",
         ):
-            cached_phase4_ops.clear()
+            _cached_hopsworks_ops.clear()
+            _cached_local_ops.clear()
             cached_live_merged.clear()
             cached_data_availability.clear()
             st.rerun()
@@ -142,18 +196,31 @@ def main() -> None:
         if len(run_id_short) > 22:
             run_id_short = run_id_short[:22] + "…"
 
+        data_source = ops_bundle.get("data_source", "local_jsonl")
+        source_label = ops_bundle.get("source_label", "Local JSONL snapshot")
+        if data_source == "hopsworks":
+            source_pill = pill_html("Hopsworks (read-only)", "ok")
+            cache_ttl_txt = "120s"
+        elif ops_bundle.get("fallback_active"):
+            source_pill = pill_html("Local JSONL fallback", "warn")
+            cache_ttl_txt = "120s"
+        else:
+            source_pill = pill_html("Local JSONL snapshot", "info")
+            cache_ttl_txt = "30s"
+
         st.markdown(
             '<div class="aw-sidebar-meta">'
-            '<div><span class="aw-live-dot"></span><strong>Read-only telemetry</strong></div>'
+            f'<div style="margin-bottom:0.4rem;">{source_pill}</div>'
             f"<div>Target (+24h): <strong>{target_ts}</strong></div>"
             f"<div>Run: <code>{run_id_short}</code></div>"
-            f"<div>Sources: <strong>{present_count}/{len(avail)}</strong> · Cache TTL 30s</div>"
+            f"<div>Local files: <strong>{present_count}/{len(avail)}</strong> · TTL {cache_ttl_txt}</div>"
             "</div>",
             unsafe_allow_html=True,
         )
 
         st.space("small")
         with st.expander("Data sources", icon=":material/database:", expanded=False):
+            st.caption(f"Operational source: {source_label}")
             for row in avail:
                 tone = "ok" if row["available"] else "warn"
                 state_lbl = "OK" if row["available"] else "Missing"
@@ -162,6 +229,13 @@ def main() -> None:
                     f"<span style='font-size:0.78rem;color:#B8C5D9;'>{row['label']}</span>",
                     unsafe_allow_html=True,
                 )
+
+    # Surface non-intrusive warning if Hopsworks credentials were present but read fell back locally
+    if ops_bundle.get("fallback_active") and ops_bundle.get("fallback_reason"):
+        st.warning(
+            str(ops_bundle["fallback_reason"]),
+            icon=":material/cloud_off:",
+        )
 
     # Route to selected dashboard section with graceful exception guard
     try:
