@@ -1,3 +1,4 @@
+from typing import Any
 import numpy as np
 import pandas as pd
 
@@ -7,6 +8,17 @@ from phase4.config import (
     MULTIMETRIC_19_FEATURES,
     WEATHER_SARIMAX_FEATURES,
 )
+
+# Conversion factor from Phase 1 live wind_speed (m/s) to Phase 2/3 training wind_speed_10m (km/h)
+MS_TO_KMH = 3.6
+
+# Strict UTC cutoff separating pre-fix 5-day-forecast Hudi commits (last pre-fix commit was
+# 2026-12-07T21:54:24Z) from corrected post-fix ingestion commits.
+POST_FIX_INGESTION_CUTOFF_UTC = pd.Timestamp("2026-12-09T15:00:00Z")
+
+# Each corrected Phase 1 ingestion fetches past_days=3 (at least 72 trailing hours up to floor("h")).
+POST_FIX_REFRESH_WINDOW_HOURS = 72
+MIN_POST_FIX_COMMIT_ROWS = 24
 
 # Column aliases from Phase 1 live pipeline (merged_data.csv / weather_features v2)
 # to Phase 2/3 historical training column names.
@@ -57,10 +69,16 @@ def transform_live_features_in_memory(
 
     df = raw_df.copy()
 
-    # 1. Harmonize Phase 1 column names to Phase 2/3 training names in memory
+    # 1. Harmonize Phase 1 column names to Phase 2/3 training names in memory.
+    #    Convert live Phase 1 wind_speed (m/s) -> wind_speed_10m (km/h) ONLY when
+    #    wind_speed_10m is absent, preventing accidental double conversion on data
+    #    already expressed in km/h (e.g., Phase 2/3 datasets or re-transformed frames).
     for src_col, dst_col in PHASE1_TO_TRAINING_COLUMN_MAP.items():
         if dst_col not in df.columns and src_col in df.columns:
-            df[dst_col] = df[src_col]
+            if src_col == "wind_speed" and dst_col == "wind_speed_10m":
+                df[dst_col] = pd.to_numeric(df[src_col], errors="coerce") * MS_TO_KMH
+            else:
+                df[dst_col] = df[src_col]
 
     if "timestamp" not in df.columns:
         raise ValueError("Live feature DataFrame is missing required 'timestamp' column.")
@@ -178,3 +196,173 @@ def validate_model_feature_schemas(transformed_df: pd.DataFrame) -> dict[str, bo
         ),
     }
     return checks
+
+
+def extract_hudi_commit_provenance(
+    feature_group: Any,
+    post_fix_cutoff_utc: pd.Timestamp = POST_FIX_INGESTION_CUTOFF_UTC,
+    refresh_window_hours: int = POST_FIX_REFRESH_WINDOW_HOURS,
+    min_commit_rows: int = MIN_POST_FIX_COMMIT_ROWS,
+) -> dict[str, Any]:
+    """
+    Read-only extraction of Hopsworks Hudi commit provenance for `weather_features` v2.
+
+    Distinguishes legacy pre-fix commits (`committedOn <= post_fix_cutoff_utc`) from
+    verified post-fix commits (`committedOn > post_fix_cutoff_utc` with >= 24 written rows)
+    and computes the refreshed hourly intervals `[c.floor('h') - 72h, c.floor('h')]`.
+    Never silently treats unavailable commit metadata as verified.
+    """
+    provenance: dict[str, Any] = {
+        "commit_metadata_verified": False,
+        "error": None,
+        "post_fix_cutoff_utc": post_fix_cutoff_utc.isoformat(),
+        "post_fix_commit_count": 0,
+        "legacy_commit_count": 0,
+        "partial_post_fix_commit_count": 0,
+        "latest_any_commit_karachi": None,
+        "latest_post_fix_commit_karachi": None,
+        "latest_post_fix_ceiling_karachi": None,
+        "post_fix_windows_karachi": [],
+    }
+    try:
+        commit_details = feature_group.commit_details()
+    except Exception as exc:
+        provenance["error"] = f"{type(exc).__name__}: {exc}"
+        return provenance
+
+    if not isinstance(commit_details, dict) or not commit_details:
+        provenance["error"] = "Hopsworks commit_details() returned empty or non-dict metadata."
+        return provenance
+
+    all_commits_khi: list[pd.Timestamp] = []
+    post_fix_commits_khi: list[pd.Timestamp] = []
+    windows: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+
+    for details in commit_details.values():
+        if not isinstance(details, dict):
+            continue
+        committed_on = str(details.get("committedOn") or "").strip()
+        if len(committed_on) < 14 or not committed_on[:14].isdigit():
+            continue
+        utc_ts = pd.to_datetime(committed_on[:14], format="%Y%m%d%H%M%S", utc=True)
+        khi_ts = utc_ts.tz_convert("Asia/Karachi").tz_localize(None)
+        all_commits_khi.append(khi_ts)
+
+        if utc_ts <= post_fix_cutoff_utc:
+            provenance["legacy_commit_count"] += 1
+            continue
+
+        # Verify commit wrote a full refresh window (ignore tiny partial/corrupted commits)
+        has_row_counts = ("rowsInserted" in details) or ("rowsUpdated" in details)
+        rows_written = int(details.get("rowsInserted") or 0) + int(details.get("rowsUpdated") or 0)
+        if has_row_counts and rows_written < min_commit_rows:
+            provenance["partial_post_fix_commit_count"] += 1
+            continue
+
+        post_fix_commits_khi.append(khi_ts)
+        c_floor = khi_ts.floor("h")
+        windows.append((c_floor - pd.Timedelta(hours=int(refresh_window_hours)), c_floor))
+
+    if not all_commits_khi:
+        provenance["error"] = "No valid committedOn timestamps found in Hopsworks commit_details()."
+        return provenance
+
+    provenance["commit_metadata_verified"] = True
+    provenance["latest_any_commit_karachi"] = max(all_commits_khi).isoformat()
+    provenance["post_fix_commit_count"] = len(post_fix_commits_khi)
+
+    if post_fix_commits_khi:
+        latest_pf = max(post_fix_commits_khi)
+        provenance["latest_post_fix_commit_karachi"] = latest_pf.isoformat()
+        provenance["latest_post_fix_ceiling_karachi"] = latest_pf.floor("h").isoformat()
+        provenance["post_fix_windows_karachi"] = [
+            (w_start.isoformat(), w_end.isoformat()) for w_start, w_end in sorted(windows)
+        ]
+
+    return provenance
+
+
+def filter_verified_reference_rows(
+    df: pd.DataFrame,
+    as_of_karachi: pd.Timestamp,
+    commit_provenance: dict[str, Any] | None = None,
+) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """
+    Apply consistent temporal and provenance eligibility rules across ForecastAgent
+    and DriftAgent:
+    - Strictly excludes future rows (`timestamp > as_of_karachi.floor('h')`).
+    - When `commit_provenance` is provided (remote Hopsworks mode):
+      * Refuses all rows if `commit_metadata_verified` is False (no silent unsafe fallback).
+      * Refuses all rows if `post_fix_commit_count == 0` (legacy pre-fix data only).
+      * Admits ONLY rows with `timestamp <= min(as_of_floor, latest_post_fix_commit.floor('h'))`
+        that fall inside a verified post-fix commit refresh window `[c_floor - 72h, c_floor]`.
+    """
+    as_of_floor = pd.to_datetime(as_of_karachi)
+    if as_of_floor.tzinfo is not None:
+        as_of_floor = as_of_floor.tz_convert("Asia/Karachi").tz_localize(None)
+    as_of_floor = as_of_floor.floor("h")
+
+    audit: dict[str, Any] = {
+        "as_of_karachi": as_of_floor.isoformat(),
+        "effective_ceiling_karachi": as_of_floor.isoformat(),
+        "commit_metadata_verified": None,
+        "post_fix_commit_count": None,
+        "legacy_commit_count": None,
+        "excluded_future_rows": 0,
+        "excluded_post_commit_legacy_rows": 0,
+        "excluded_pre_fix_legacy_rows": 0,
+        "rejection_reason": None,
+    }
+
+    if df is None or df.empty or "timestamp" not in df.columns:
+        return pd.DataFrame(columns=df.columns if df is not None else []), audit
+
+    ts = pd.to_datetime(df["timestamp"], errors="coerce")
+    if ts.dt.tz is not None:
+        ts = ts.dt.tz_convert("Asia/Karachi").dt.tz_localize(None)
+
+    valid_ts_mask = ts.notna()
+    future_mask = valid_ts_mask & (ts > as_of_floor)
+    audit["excluded_future_rows"] = int(future_mask.sum())
+
+    if commit_provenance is None:
+        eligible_mask = valid_ts_mask & (ts <= as_of_floor)
+        return df.loc[eligible_mask].copy().reset_index(drop=True), audit
+
+    verified = bool(commit_provenance.get("commit_metadata_verified"))
+    pf_count = int(commit_provenance.get("post_fix_commit_count") or 0)
+    leg_count = int(commit_provenance.get("legacy_commit_count") or 0)
+    audit["commit_metadata_verified"] = verified
+    audit["post_fix_commit_count"] = pf_count
+    audit["legacy_commit_count"] = leg_count
+
+    if not verified:
+        audit["rejection_reason"] = "commit_metadata_unavailable"
+        audit["excluded_pre_fix_legacy_rows"] = int((valid_ts_mask & (ts <= as_of_floor)).sum())
+        return df.iloc[0:0].copy(), audit
+
+    windows_raw = commit_provenance.get("post_fix_windows_karachi") or []
+    latest_pf_str = commit_provenance.get("latest_post_fix_ceiling_karachi")
+    if pf_count == 0 or not windows_raw or not latest_pf_str:
+        audit["rejection_reason"] = "no_post_fix_ingestion_commits"
+        audit["excluded_pre_fix_legacy_rows"] = int((valid_ts_mask & (ts <= as_of_floor)).sum())
+        return df.iloc[0:0].copy(), audit
+
+    commit_floor = pd.to_datetime(latest_pf_str).floor("h")
+    effective_ceiling = min(as_of_floor, commit_floor)
+    audit["effective_ceiling_karachi"] = effective_ceiling.isoformat()
+
+    in_any_window = pd.Series(False, index=df.index)
+    for w_start_raw, w_end_raw in windows_raw:
+        w_start = pd.to_datetime(w_start_raw)
+        w_end = pd.to_datetime(w_end_raw)
+        in_any_window = in_any_window | ((ts >= w_start) & (ts <= w_end))
+
+    post_commit_mask = valid_ts_mask & (ts <= as_of_floor) & (ts > effective_ceiling)
+    pre_fix_mask = valid_ts_mask & (ts <= effective_ceiling) & (~in_any_window)
+    eligible_mask = valid_ts_mask & (ts <= effective_ceiling) & in_any_window
+
+    audit["excluded_post_commit_legacy_rows"] = int(post_commit_mask.sum())
+    audit["excluded_pre_fix_legacy_rows"] = int(pre_fix_mask.sum())
+
+    return df.loc[eligible_mask].copy().reset_index(drop=True), audit

@@ -2,6 +2,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import re
 from typing import Any, Callable
 import numpy as np
 import pandas as pd
@@ -13,7 +14,11 @@ from phase4.config import (
     PHASE3_VALIDATION_BASELINES,
     PROJECT_ROOT,
 )
-from phase4.feature_adapter import transform_live_features_in_memory
+from phase4.feature_adapter import (
+    MS_TO_KMH,
+    filter_verified_reference_rows,
+    transform_live_features_in_memory,
+)
 from phase4.ledger_store import LedgerStore
 from phase4.state import AgentWeatherState, DriftLogEntry, ForecastEntry
 
@@ -25,6 +30,106 @@ METRIC_TO_OBSERVATION_COLUMN = {
     "UV": "uv_index",
     "Wind speed": "wind_speed_10m",
 }
+
+# Explicit actual-value provenance classification (distinguishes reference-based
+# weather/CAMS proxy evaluation from metrics with no verified ground sensor).
+METRIC_ACTUAL_PROVENANCE: dict[str, dict[str, Any]] = {
+    "AQI": {
+        "verification_class": "proxy_cams_analysis_evaluation",
+        "provenance": "Open-Meteo CAMS atmospheric model analysis proxy (not a regulatory ground AQI monitor)",
+        "has_verified_ground_actuals": False,
+        "allow_reference_rmse_evaluation": True,
+    },
+    "Temperature": {
+        "verification_class": "reference_based_weather_evaluation",
+        "provenance": "OpenWeather current station observation anchored to Open-Meteo past-hour NWP analysis",
+        "has_verified_ground_actuals": False,
+        "allow_reference_rmse_evaluation": True,
+    },
+    "Humidity": {
+        "verification_class": "reference_based_weather_evaluation",
+        "provenance": "OpenWeather current station observation anchored to Open-Meteo past-hour NWP analysis",
+        "has_verified_ground_actuals": False,
+        "allow_reference_rmse_evaluation": True,
+    },
+    "Precipitation": {
+        "verification_class": "reference_based_weather_evaluation",
+        "provenance": "OpenWeather current station observation anchored to Open-Meteo past-hour NWP analysis",
+        "has_verified_ground_actuals": False,
+        "allow_reference_rmse_evaluation": True,
+    },
+    "Rain probability": {
+        "verification_class": "reference_based_weather_evaluation",
+        "provenance": "Binary rain occurrence (>0.1 mm) derived from station/NWP precipitation reference",
+        "has_verified_ground_actuals": False,
+        "allow_reference_rmse_evaluation": True,
+    },
+    "UV": {
+        "verification_class": "unverified_model_derived_no_ground_actuals",
+        "provenance": "Open-Meteo radiative model UV estimate (no ground UV radiometer sensor available)",
+        "has_verified_ground_actuals": False,
+        "allow_reference_rmse_evaluation": False,
+    },
+    "Wind speed": {
+        "verification_class": "reference_based_weather_evaluation",
+        "provenance": "OpenWeather current station observation anchored to Open-Meteo past-hour NWP analysis (evaluated in km/h matching Phase 3 baseline)",
+        "has_verified_ground_actuals": False,
+        "allow_reference_rmse_evaluation": True,
+    },
+    "Wind direction": {
+        "verification_class": "reference_based_weather_evaluation",
+        "provenance": "OpenWeather current station observation anchored to Open-Meteo past-hour NWP analysis",
+        "has_verified_ground_actuals": False,
+        "allow_reference_rmse_evaluation": True,
+    },
+}
+
+_RUN_ID_TS_RE = re.compile(r"^run_(\d{8}T\d{6}Z)_")
+
+
+def _current_karachi_hour() -> pd.Timestamp:
+    return pd.Timestamp.now(tz="Asia/Karachi").tz_localize(None).floor("h")
+
+
+def _normalize_karachi_naive(val: Any) -> pd.Timestamp:
+    ts = pd.to_datetime(val)
+    if ts.tzinfo is not None:
+        return ts.tz_convert("Asia/Karachi").tz_localize(None)
+    return ts
+
+
+def _parse_run_id_utc(run_id: Any) -> pd.Timestamp | None:
+    if not run_id:
+        return None
+    match = _RUN_ID_TS_RE.match(str(run_id).strip())
+    if not match:
+        return None
+    try:
+        return pd.to_datetime(match.group(1), format="%Y%m%dT%H%M%SZ", utc=True)
+    except Exception:
+        return None
+
+
+def is_legacy_future_origin_forecast(
+    rec: dict[str, Any], tolerance_hours: float = 2.0
+) -> bool:
+    """
+    Identify pre-fix legacy forecast ledger runs whose `feature_timestamp` was
+    ahead of the pipeline's execution time (`run_id` UTC timestamp + tolerance).
+    """
+    run_utc = _parse_run_id_utc(rec.get("run_id"))
+    feat_raw = rec.get("feature_timestamp")
+    if run_utc is None or not feat_raw:
+        return False
+    try:
+        feat_ts = pd.to_datetime(feat_raw)
+        if feat_ts.tzinfo is None:
+            feat_utc = feat_ts.tz_localize("Asia/Karachi").tz_convert("UTC")
+        else:
+            feat_utc = feat_ts.tz_convert("UTC")
+        return bool(feat_utc > run_utc + pd.Timedelta(hours=tolerance_hours))
+    except Exception:
+        return False
 
 
 class DriftAgent:
@@ -88,13 +193,32 @@ class DriftAgent:
         live_df: pd.DataFrame,
         reference_df: pd.DataFrame,
         event_timestamp: str | None = None,
+        as_of_timestamp: pd.Timestamp | str | None = None,
+        commit_provenance: dict[str, Any] | None = None,
     ) -> dict[str, DriftLogEntry]:
         """
-        Compare live features against reference training features using Two-Sample
-        Kolmogorov-Smirnov test and standardized mean z-score.
+        Compare live features (strictly filtered `timestamp <= as_of_karachi.floor('h')`
+        and, when `commit_provenance` is supplied, strictly within verified post-fix
+        Hudi commit refresh windows) against reference training features using
+        Two-Sample Kolmogorov-Smirnov test and standardized mean z-score.
         """
         ts_str = event_timestamp or datetime.now(timezone.utc).isoformat()
-        transformed_live = transform_live_features_in_memory(live_df)
+        as_of_karachi = (
+            _current_karachi_hour()
+            if as_of_timestamp is None
+            else _normalize_karachi_naive(as_of_timestamp).floor("h")
+        )
+        transformed_all = transform_live_features_in_memory(live_df)
+        transformed_live, prov_audit = filter_verified_reference_rows(
+            transformed_all,
+            as_of_karachi=as_of_karachi,
+            commit_provenance=commit_provenance,
+        )
+        excluded_future_rows = int(prov_audit["excluded_future_rows"])
+        excluded_post_commit_legacy = int(prov_audit["excluded_post_commit_legacy_rows"])
+        excluded_pre_fix_legacy = int(prov_audit["excluded_pre_fix_legacy_rows"])
+        rejection_reason = prov_audit.get("rejection_reason")
+
         cfg = self.drift_config["data_drift"]
         ks_thresh = float(cfg["ks_statistic_threshold"])
         pval_thresh = float(cfg["ks_pvalue_threshold"])
@@ -104,13 +228,22 @@ class DriftAgent:
         results: dict[str, DriftLogEntry] = {}
 
         for feat in features:
-            if feat not in transformed_live.columns or feat not in reference_df.columns:
+            if feat not in transformed_all.columns or feat not in reference_df.columns:
                 continue
 
-            live_vals = pd.to_numeric(transformed_live[feat], errors="coerce").dropna().to_numpy()
+            live_vals = (
+                pd.to_numeric(transformed_live[feat], errors="coerce").dropna().to_numpy()
+                if not transformed_live.empty and feat in transformed_live.columns
+                else np.array([], dtype=float)
+            )
             ref_vals = pd.to_numeric(reference_df[feat], errors="coerce").dropna().to_numpy()
 
             if len(live_vals) == 0 or len(ref_vals) == 0:
+                action_str = (
+                    f"skipped_{rejection_reason}"
+                    if rejection_reason
+                    else "none_insufficient_feature_samples"
+                )
                 results[feat] = {
                     "run_id": run_id,
                     "timestamp": ts_str,
@@ -121,8 +254,14 @@ class DriftAgent:
                     "threshold": ks_thresh,
                     "drift_detected": False,
                     "status": "insufficient_observations",
-                    "action_taken": "none_insufficient_feature_samples",
-                    "details": {},
+                    "action_taken": action_str,
+                    "details": {
+                        "excluded_future_rows": excluded_future_rows,
+                        "excluded_post_commit_legacy_rows": excluded_post_commit_legacy,
+                        "excluded_pre_fix_legacy_rows": excluded_pre_fix_legacy,
+                        "rejection_reason": rejection_reason,
+                        "as_of_karachi": as_of_karachi.isoformat(),
+                    },
                 }
                 continue
 
@@ -170,6 +309,10 @@ class DriftAgent:
                     "reference_std": round(ref_std, 4),
                     "live_samples": int(len(live_vals)),
                     "reference_samples": int(len(ref_vals)),
+                    "excluded_future_rows": excluded_future_rows,
+                    "excluded_post_commit_legacy_rows": excluded_post_commit_legacy,
+                    "excluded_pre_fix_legacy_rows": excluded_pre_fix_legacy,
+                    "as_of_karachi": as_of_karachi.isoformat(),
                 },
             }
 
@@ -192,23 +335,30 @@ class DriftAgent:
         actual_observations_df: pd.DataFrame | None = None,
         forecast_ledger_records: list[ForecastEntry] | None = None,
         event_timestamp: str | None = None,
+        as_of_timestamp: pd.Timestamp | str | None = None,
+        commit_provenance: dict[str, Any] | None = None,
     ) -> dict[str, DriftLogEntry]:
         """
         Compare recent forecast errors against Phase 3 validation RMSE baselines.
-        Supports all 8 metrics:
-        - Scalar metrics (`AQI`, `Temperature`, `Humidity`, `Precipitation`, `UV`, `Wind speed`):
-          direct squared error against the observed column.
-        - `Wind direction`: 2D unit-vector sine/cosine squared error
-          `0.5 * ((sin_actual - sin_pred)^2 + (cos_actual - cos_pred)^2)` matching
-          the Phase 3 validation RMSE baseline (`0.422827`).
-        - `Rain probability`: Brier squared error `(actual_rain - pred_prob)^2` where
-          `actual_rain = 1.0 if precipitation > 0.1 else 0.0` (the documented rule
-          from `prepare_all_targets.py`), matching the Phase 3 validation baseline (`0.214762`).
-        Never fabricates future observations: if matching actual observations for
-        forecast `target_timestamp` are not available or fewer than
-        `min_matched_observations`, reports `insufficient_observations`.
+        Safeguards:
+        - Filters actual reference observations strictly to `timestamp <= as_of_karachi.floor('h')`
+          and, when `commit_provenance` is provided, strictly to verified post-fix Hudi
+          commit refresh windows (no silent fallback when commit metadata is unavailable).
+        - Excludes invalid legacy future-origin forecast runs (`feature_timestamp >
+          run_time_utc + 2h`) from scoring.
+        - Converts operational m/s `Wind speed` forecasts to km/h (`* 3.6`) when
+          comparing against `wind_speed_10m` (km/h) and `PHASE3_VALIDATION_BASELINES` (km/h).
+        - Explicitly distinguishes reference-based / CAMS-proxy evaluation from
+          verified ground-truth evaluation. For UV (purely radiative model-derived
+          with no ground UV sensor), reports `no_verified_ground_actuals` (`score=None`)
+          instead of fabricating ground-truth drift scores.
         """
         ts_str = event_timestamp or datetime.now(timezone.utc).isoformat()
+        as_of_karachi = (
+            _current_karachi_hour()
+            if as_of_timestamp is None
+            else _normalize_karachi_naive(as_of_timestamp).floor("h")
+        )
         cfg = self.drift_config["model_drift"]
         ratio_thresh = float(cfg["rmse_ratio_threshold"])
         min_obs = int(cfg["min_matched_observations"])
@@ -221,17 +371,76 @@ class DriftAgent:
         )
 
         obs_lookup: pd.DataFrame | None = None
+        excluded_future_obs_rows = 0
+        excluded_post_commit_obs_rows = 0
+        excluded_pre_fix_obs_rows = 0
+        obs_rejection_reason: str | None = None
         if actual_observations_df is not None and len(actual_observations_df) > 0:
-            obs_df = transform_live_features_in_memory(actual_observations_df)
-            obs_df["ts_key"] = obs_df["timestamp"].apply(self._to_karachi_ts_key)
-            obs_lookup = obs_df.drop_duplicates(subset=["ts_key"]).set_index("ts_key")
+            obs_all = transform_live_features_in_memory(actual_observations_df)
+            obs_df, obs_audit = filter_verified_reference_rows(
+                obs_all,
+                as_of_karachi=as_of_karachi,
+                commit_provenance=commit_provenance,
+            )
+            excluded_future_obs_rows = int(obs_audit["excluded_future_rows"])
+            excluded_post_commit_obs_rows = int(obs_audit["excluded_post_commit_legacy_rows"])
+            excluded_pre_fix_obs_rows = int(obs_audit["excluded_pre_fix_legacy_rows"])
+            obs_rejection_reason = obs_audit.get("rejection_reason")
+            if not obs_df.empty:
+                obs_df["ts_key"] = obs_df["timestamp"].apply(self._to_karachi_ts_key)
+                obs_lookup = obs_df.drop_duplicates(subset=["ts_key"], keep="last").set_index("ts_key")
 
         results: dict[str, DriftLogEntry] = {}
 
         for metric, val_rmse in self.validation_baselines.items():
-            metric_forecasts = [
-                r for r in ledger if r.get("metric") == metric
-            ][-lookback:]
+            prov_info = METRIC_ACTUAL_PROVENANCE.get(
+                metric,
+                {
+                    "verification_class": "reference_based_evaluation",
+                    "provenance": "Historical reference observations",
+                    "has_verified_ground_actuals": False,
+                    "allow_reference_rmse_evaluation": True,
+                },
+            )
+
+            all_metric_forecasts = [r for r in ledger if r.get("metric") == metric]
+            valid_metric_forecasts = [
+                r for r in all_metric_forecasts if not is_legacy_future_origin_forecast(r)
+            ]
+            excluded_legacy_count = len(all_metric_forecasts) - len(valid_metric_forecasts)
+            metric_forecasts = valid_metric_forecasts[-lookback:]
+
+            # Metrics with no ground-truth sensor or independent reference (e.g., model-derived UV)
+            if not prov_info["allow_reference_rmse_evaluation"]:
+                results[metric] = {
+                    "run_id": run_id,
+                    "timestamp": ts_str,
+                    "metric": metric,
+                    "drift_type": "model_drift",
+                    "method": cfg["method"],
+                    "score": None,
+                    "threshold": ratio_thresh,
+                    "drift_detected": False,
+                    "status": "no_verified_ground_actuals",
+                    "action_taken": "skipped_no_verified_ground_uv_sensor",
+                    "details": {
+                        "matched_observations": 0,
+                        "min_required_observations": min_obs,
+                        "validation_rmse_baseline": round(float(val_rmse), 6),
+                        "actual_verification_class": prov_info["verification_class"],
+                        "actual_data_provenance": prov_info["provenance"],
+                        "excluded_legacy_future_origin_forecasts": excluded_legacy_count,
+                        "excluded_future_observation_rows": excluded_future_obs_rows,
+                        "excluded_post_commit_legacy_rows": excluded_post_commit_obs_rows,
+                        "excluded_pre_fix_legacy_rows": excluded_pre_fix_obs_rows,
+                        "note": (
+                            "No verified ground UV radiometer observations exist for Karachi; "
+                            "Open-Meteo uv_index is radiative model output. Model drift score "
+                            "is left None rather than fabricated."
+                        ),
+                    },
+                }
+                continue
 
             matched_errors_sq: list[float] = []
             if obs_lookup is not None:
@@ -251,6 +460,11 @@ class DriftAgent:
                         if obs_col in obs_lookup.columns:
                             actual_val = float(obs_lookup.loc[t_key, obs_col])
                             pred_val = float(rec["forecast_value"])
+                            # Align Wind speed forecast (operational m/s) with wind_speed_10m & baseline (km/h)
+                            if metric == "Wind speed":
+                                rec_unit = str(rec.get("unit") or "m/s").strip().lower()
+                                if rec_unit in ("m/s", "ms", "m s-1"):
+                                    pred_val = pred_val * MS_TO_KMH
                             matched_errors_sq.append((actual_val - pred_val) ** 2)
                     elif metric == "Wind direction":
                         if (
@@ -299,6 +513,11 @@ class DriftAgent:
                             matched_errors_sq.append((actual_rain - pred_prob) ** 2)
 
             if len(matched_errors_sq) < min_obs:
+                action_str = (
+                    f"skipped_{obs_rejection_reason}"
+                    if obs_rejection_reason
+                    else "pending_evaluation_awaiting_actual_observations"
+                )
                 results[metric] = {
                     "run_id": run_id,
                     "timestamp": ts_str,
@@ -309,14 +528,22 @@ class DriftAgent:
                     "threshold": ratio_thresh,
                     "drift_detected": False,
                     "status": "insufficient_observations",
-                    "action_taken": "pending_evaluation_awaiting_actual_observations",
+                    "action_taken": action_str,
                     "details": {
                         "matched_observations": len(matched_errors_sq),
                         "min_required_observations": min_obs,
                         "validation_rmse_baseline": round(float(val_rmse), 6),
+                        "actual_verification_class": prov_info["verification_class"],
+                        "actual_data_provenance": prov_info["provenance"],
+                        "excluded_legacy_future_origin_forecasts": excluded_legacy_count,
+                        "excluded_future_observation_rows": excluded_future_obs_rows,
+                        "excluded_post_commit_legacy_rows": excluded_post_commit_obs_rows,
+                        "excluded_pre_fix_legacy_rows": excluded_pre_fix_obs_rows,
+                        "rejection_reason": obs_rejection_reason,
                         "note": (
                             "24h-ahead target timestamps do not yet have sufficient "
-                            "verified actual observations; future actuals are never fabricated."
+                            "verified reference observations (<= current Karachi hour); future "
+                            "actuals are never fabricated and legacy future-origin runs are excluded."
                         ),
                     },
                 }
@@ -331,6 +558,21 @@ class DriftAgent:
                 else "no_action_within_threshold"
             )
 
+            eval_details: dict[str, Any] = {
+                "recent_rmse": round(recent_rmse, 6),
+                "validation_rmse_baseline": round(float(val_rmse), 6),
+                "rmse_ratio": round(rmse_ratio, 4),
+                "matched_observations": len(matched_errors_sq),
+                "actual_verification_class": prov_info["verification_class"],
+                "actual_data_provenance": prov_info["provenance"],
+                "excluded_legacy_future_origin_forecasts": excluded_legacy_count,
+                "excluded_future_observation_rows": excluded_future_obs_rows,
+                "excluded_post_commit_legacy_rows": excluded_post_commit_obs_rows,
+                "excluded_pre_fix_legacy_rows": excluded_pre_fix_obs_rows,
+            }
+            if metric == "Wind speed":
+                eval_details["evaluation_unit"] = "km/h"
+
             results[metric] = {
                 "run_id": run_id,
                 "timestamp": ts_str,
@@ -342,12 +584,7 @@ class DriftAgent:
                 "drift_detected": drift_detected,
                 "status": "evaluated",
                 "action_taken": action,
-                "details": {
-                    "recent_rmse": round(recent_rmse, 6),
-                    "validation_rmse_baseline": round(float(val_rmse), 6),
-                    "rmse_ratio": round(rmse_ratio, 4),
-                    "matched_observations": len(matched_errors_sq),
-                },
+                "details": eval_details,
             }
 
         return results
@@ -437,13 +674,23 @@ class DriftAgent:
                     seen_keys.add(key)
                     combined_ledger.append(entry)
 
+            commit_provenance = (
+                (state.get("latest_features_summary") or {}).get("commit_provenance")
+                if isinstance(state.get("latest_features_summary"), dict)
+                else None
+            )
+
             data_drift = self.evaluate_data_drift(
-                run_id=run_id, live_df=live_data, reference_df=ref_data
+                run_id=run_id,
+                live_df=live_data,
+                reference_df=ref_data,
+                commit_provenance=commit_provenance,
             )
             model_drift = self.evaluate_model_drift(
                 run_id=run_id,
                 actual_observations_df=effective_actual_df,
                 forecast_ledger_records=combined_ledger,
+                commit_provenance=commit_provenance,
             )
 
             all_entries = list(data_drift.values()) + list(model_drift.values())

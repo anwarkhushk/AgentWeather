@@ -17,23 +17,49 @@ print("Duplicate AQI:", aqi_df["timestamp"].duplicated().sum())
 print("Duplicate Weather:", weather_df["timestamp"].duplicated().sum())
 print("Duplicate UV:", uv_df["timestamp"].duplicated().sum())
 
-# 4. Set timestamps as indexes
-aqi_df = aqi_df.set_index("timestamp").sort_index()
-weather_df = weather_df.set_index("timestamp").sort_index()
-uv_df = uv_df.set_index("timestamp").sort_index()
+# 4. Enforce strict current-hour ceiling in Asia/Karachi (zero future-dated rows)
+current_hour_karachi = pd.Timestamp.now(tz="Asia/Karachi").tz_localize(None).floor("h")
 
-# 5. Find common time range
+for label, frame in (("AQI", aqi_df), ("Weather", weather_df), ("UV", uv_df)):
+    future_rows = int((frame["timestamp"] > current_hour_karachi).sum())
+    if future_rows > 0:
+        print(
+            f"Warning: Excluding {future_rows} future-dated {label} row(s) beyond {current_hour_karachi}"
+        )
+
+aqi_df = aqi_df[aqi_df["timestamp"] <= current_hour_karachi]
+weather_df = weather_df[weather_df["timestamp"] <= current_hour_karachi]
+uv_df = uv_df[uv_df["timestamp"] <= current_hour_karachi]
+
+# Set timestamps as indexes and deduplicate
+aqi_df = aqi_df.drop_duplicates(subset=["timestamp"], keep="last").set_index("timestamp").sort_index()
+weather_df = weather_df.drop_duplicates(subset=["timestamp"], keep="last").set_index("timestamp").sort_index()
+uv_df = uv_df.drop_duplicates(subset=["timestamp"], keep="last").set_index("timestamp").sort_index()
+
+if aqi_df.empty or weather_df.empty or uv_df.empty:
+    raise RuntimeError(
+        f"One or more input datasets have no valid rows at or before {current_hour_karachi}."
+    )
+
+# 5. Find common time range strictly bounded by current Karachi hour
 start_time = max(
     aqi_df.index.min(),
     weather_df.index.min(),
-    uv_df.index.min()
+    uv_df.index.min(),
 )
 
 end_time = min(
     aqi_df.index.max(),
     weather_df.index.max(),
-    uv_df.index.max()
+    uv_df.index.max(),
+    current_hour_karachi,
 )
+
+if end_time < start_time:
+    raise RuntimeError(
+        f"No overlapping timestamp range at or before {current_hour_karachi}: "
+        f"start={start_time}, end={end_time}"
+    )
 
 print("\nCommon time range:", start_time, "to", end_time)
 
@@ -41,8 +67,13 @@ print("\nCommon time range:", start_time, "to", end_time)
 hourly_index = pd.date_range(
     start=start_time,
     end=end_time,
-    freq="h"
+    freq="h",
 )
+
+if len(hourly_index) < 24:
+    raise RuntimeError(
+        f"Merged hourly window has only {len(hourly_index)} row(s); at least 24 contiguous hours required."
+    )
 
 # 7. Align AQI and UV data
 aqi_aligned = aqi_df.reindex(hourly_index)
@@ -146,8 +177,71 @@ merged_df["temperature_rolling_mean_3h"] = (
     merged_df["temperature"].rolling(window=3).mean()
 )
 
+# 17b. Enforce exact weather_features v2 schema dtypes and column order
+if (merged_df["timestamp"] > current_hour_karachi).any():
+    raise RuntimeError("Future-dated rows detected in merged_df; refusing to save.")
+
+# Ensure bigint columns match weather_features v2 (us_aqi, hour, day, month)
+if merged_df["us_aqi"].isna().any():
+    raise RuntimeError("Missing us_aqi values after hourly alignment; refusing to save.")
+merged_df["us_aqi"] = pd.to_numeric(merged_df["us_aqi"], errors="raise").astype("int64")
+merged_df["hour"] = merged_df["hour"].astype("int64")
+merged_df["day"] = merged_df["day"].astype("int64")
+merged_df["month"] = merged_df["month"].astype("int64")
+
+# Ensure double columns match weather_features v2 even when weather_data.csv is 1-hourly
+double_columns = [
+    "pm2_5",
+    "pm10",
+    "temperature",
+    "humidity",
+    "pressure",
+    "wind_speed",
+    "precipitation",
+    "rain_probability",
+    "wind_direction",
+    "uv_index",
+    "aqi_rate_change",
+    "pm25_rate_change",
+    "temperature_rate_change",
+    "aqi_rolling_mean_3h",
+    "pm25_rolling_mean_3h",
+    "temperature_rolling_mean_3h",
+]
+for col in double_columns:
+    merged_df[col] = pd.to_numeric(merged_df[col], errors="coerce").astype("float64")
+
+merged_df["weather"] = merged_df["weather"].fillna("clear sky").astype(str)
+
+ordered_columns = [
+    "timestamp",
+    "us_aqi",
+    "pm2_5",
+    "pm10",
+    "temperature",
+    "humidity",
+    "pressure",
+    "wind_speed",
+    "weather",
+    "precipitation",
+    "rain_probability",
+    "wind_direction",
+    "uv_index",
+    "hour",
+    "day",
+    "month",
+    "aqi_rate_change",
+    "pm25_rate_change",
+    "temperature_rate_change",
+    "aqi_rolling_mean_3h",
+    "pm25_rolling_mean_3h",
+    "temperature_rolling_mean_3h",
+]
+merged_df = merged_df[ordered_columns]
+
 # 18. Validate merged dataset
 print("\nTotal merged records:", len(merged_df))
+print("Current Karachi hour ceiling:", current_hour_karachi)
 print("\nColumns:", merged_df.columns.tolist())
 
 print("\nMerged Dataset Preview:")

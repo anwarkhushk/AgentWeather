@@ -731,6 +731,391 @@ class TestPhase4MultiAgentSystem(unittest.TestCase):
                 # Must not raise SystemExit on clean runs
                 run_phase4_agents.main()
 
+    def test_14_forecast_agent_rejects_future_origins_validates_contiguity_and_flags_stale_input(self):
+        agent = ForecastAgent(ledger_store=self.ledger, use_remote_hopsworks=False)
+        base_df = self.live_df.copy()
+        base_df["timestamp"] = pd.to_datetime(base_df["timestamp"])
+        last_valid_ts = base_df["timestamp"].max()
+
+        # Append 12 future-dated rows beyond as_of_timestamp (= last_valid_ts)
+        future_rows = base_df.iloc[-12:].copy()
+        future_rows["timestamp"] = [
+            last_valid_ts + pd.Timedelta(hours=i + 1) for i in range(12)
+        ]
+        mixed_df = pd.concat([base_df, future_rows], ignore_index=True)
+
+        forecasts, summary, _ = agent.generate_forecasts(
+            run_id="run_20261125T180000Z_valid",
+            raw_df=mixed_df,
+            as_of_timestamp=last_valid_ts,
+        )
+        self.assertEqual(summary["feature_timestamp"], last_valid_ts.isoformat())
+        self.assertEqual(
+            summary["target_timestamp"],
+            (last_valid_ts + pd.Timedelta(hours=24)).isoformat(),
+        )
+        self.assertEqual(summary["excluded_future_rows"], 12)
+        self.assertFalse(summary["input_data_stale"])
+        self.assertTrue(summary["contiguous_hourly_sequence_verified"])
+        self.assertEqual(
+            forecasts["AQI"]["metadata"]["data_provenance"],
+            "open_meteo_cams_aqi_analysis_estimate",
+        )
+        self.assertEqual(
+            forecasts["UV"]["metadata"]["data_provenance"],
+            "open_meteo_radiative_model_uv_estimate",
+        )
+
+        # Stale input (>3h behind as_of_timestamp) is explicitly flagged
+        _, stale_summary, _ = agent.generate_forecasts(
+            run_id="run_20261126T000000Z_stale",
+            raw_df=base_df,
+            as_of_timestamp=last_valid_ts + pd.Timedelta(hours=6),
+        )
+        self.assertTrue(stale_summary["input_data_stale"])
+        self.assertEqual(stale_summary["input_age_hours"], 6.0)
+
+        # Non-contiguous trailing 24h sequence (missing 1 hour) must raise ValueError
+        gapped_df = base_df.drop(index=base_df.index[-5]).reset_index(drop=True)
+        with self.assertRaises(ValueError) as ctx_gap:
+            agent.generate_forecasts(
+                run_id="run_gap_test",
+                raw_df=gapped_df,
+                as_of_timestamp=last_valid_ts,
+            )
+        self.assertIn("not contiguous hourly", str(ctx_gap.exception))
+
+        # All-future DataFrame must raise ValueError
+        with self.assertRaises(ValueError):
+            agent.generate_forecasts(
+                run_id="run_all_future",
+                raw_df=future_rows,
+                as_of_timestamp=last_valid_ts,
+            )
+
+        # Remote Hudi commit provenance guard (floor('h') ceiling, no silent fallback,
+        # legacy-only rejection, and failed-ingestion protection)
+        commit_khi = last_valid_ts - pd.Timedelta(hours=10) + pd.Timedelta(minutes=45)
+        commit_ts_utc = commit_khi.tz_localize("Asia/Karachi").tz_convert("UTC")
+        mock_fg = MagicMock()
+        mock_fg.read.return_value = base_df.copy()
+        mock_fg.commit_details.return_value = {
+            "1": {
+                "committedOn": commit_ts_utc.strftime("%Y%m%d%H%M%S") + "000",
+                "rowsInserted": 72,
+                "rowsUpdated": 0,
+            }
+        }
+        mock_fs = MagicMock()
+        mock_fs.get_feature_group.return_value = mock_fg
+        mock_mr = MagicMock()
+
+        # Case A: Commit is BEFORE post_fix_cutoff_utc (legacy-only) -> MUST refuse
+        legacy_only_agent = ForecastAgent(
+            ledger_store=self.ledger,
+            use_remote_hopsworks=True,
+            feature_store=mock_fs,
+            model_registry=mock_mr,
+        )
+        legacy_only_agent._loaded_models = agent._load_registry_models()
+        with self.assertRaises(ValueError) as ctx_leg:
+            legacy_only_agent.generate_forecasts(
+                run_id="run_legacy_only_block",
+                raw_df=None,
+                as_of_timestamp=last_valid_ts,
+            )
+        self.assertIn("legacy pre-fix", str(ctx_leg.exception))
+
+        # Case B: Commit metadata unavailable -> MUST raise RuntimeError (no silent fallback)
+        broken_fg = MagicMock()
+        broken_fg.read.return_value = base_df.copy()
+        broken_fg.commit_details.side_effect = RuntimeError("Hudi metadata endpoint error")
+        broken_fs = MagicMock()
+        broken_fs.get_feature_group.return_value = broken_fg
+        unverified_agent = ForecastAgent(
+            ledger_store=self.ledger,
+            use_remote_hopsworks=True,
+            feature_store=broken_fs,
+            model_registry=mock_mr,
+        )
+        unverified_agent._loaded_models = agent._load_registry_models()
+        with self.assertRaises(RuntimeError) as ctx_unv:
+            unverified_agent.generate_forecasts(
+                run_id="run_unverified_commit",
+                raw_df=None,
+                as_of_timestamp=last_valid_ts,
+            )
+        self.assertIn("commit metadata unavailable", str(ctx_unv.exception))
+
+        # Case C: Post-fix commit at HH:45 floors to HH:00 (NEVER ceil to HH+1:00) and
+        # excludes the 10 un-refreshed post-commit rows after failed ingestion
+        remote_guard_agent = ForecastAgent(
+            ledger_store=self.ledger,
+            use_remote_hopsworks=True,
+            feature_store=mock_fs,
+            model_registry=mock_mr,
+        )
+        remote_guard_agent.post_fix_cutoff_utc = commit_ts_utc - pd.Timedelta(hours=1)
+        remote_guard_agent._loaded_models = agent._load_registry_models()
+        _, guarded_summary, _ = remote_guard_agent.generate_forecasts(
+            run_id="run_commit_guard",
+            raw_df=None,
+            as_of_timestamp=last_valid_ts,
+        )
+        # HH:45 floors to HH:00 -> exactly 10 rows excluded, NOT 9 (which ceil would leak)
+        self.assertEqual(guarded_summary["excluded_post_commit_legacy_rows"], 10)
+        self.assertEqual(
+            guarded_summary["feature_timestamp"],
+            (last_valid_ts - pd.Timedelta(hours=10)).isoformat(),
+        )
+        self.assertTrue(guarded_summary["input_data_stale"])
+        self.assertTrue(guarded_summary["commit_metadata_verified"])
+
+    def test_17_wind_speed_unit_compatibility_no_double_conversion_and_consistent_drift(self):
+        # 1. 10 m/s live wind_speed -> 36 km/h wind_speed_10m for models, 10 m/s preserved operationally
+        ws_df = self.live_df.copy()
+        ws_df["wind_speed"] = 10.0
+        transformed = transform_live_features_in_memory(ws_df)
+        self.assertTrue(np.allclose(transformed["wind_speed"].to_numpy(), 10.0))
+        self.assertTrue(np.allclose(transformed["wind_speed_10m"].to_numpy(), 36.0))
+
+        # Re-transforming already-transformed DataFrame must NOT double-convert km/h
+        retransformed = transform_live_features_in_memory(transformed)
+        self.assertTrue(np.allclose(retransformed["wind_speed_10m"].to_numpy(), 36.0))
+
+        # Historical DataFrame already containing wind_speed_10m (km/h) must NOT be multiplied by 3.6
+        hist_in = transformed.drop(columns=["wind_speed"]).copy()
+        hist_out = transform_live_features_in_memory(hist_in)
+        self.assertTrue(np.allclose(hist_out["wind_speed_10m"].to_numpy(), 36.0))
+
+        # Operational ForecastAgent output stays 10.0 m/s while model input is 36.0 km/h
+        fa = ForecastAgent(ledger_store=self.ledger, use_remote_hopsworks=False)
+        forecasts, summary, _ = fa.generate_forecasts(
+            run_id="run_ws_units",
+            raw_df=ws_df,
+            as_of_timestamp=pd.to_datetime(ws_df["timestamp"]).max(),
+        )
+        self.assertEqual(forecasts["Wind speed"]["unit"], "m/s")
+        self.assertAlmostEqual(forecasts["Wind speed"]["forecast_value"], 10.0, places=4)
+        self.assertAlmostEqual(
+            forecasts["Wind speed"]["metadata"]["current_observed_value"], 10.0, places=4
+        )
+        self.assertAlmostEqual(
+            forecasts["Wind speed"]["metadata"]["current_observed_kmh"], 36.0, places=4
+        )
+        self.assertAlmostEqual(summary["latest_observations"]["wind_speed_ms"], 10.0, places=4)
+        self.assertAlmostEqual(summary["latest_observations"]["wind_speed_10m"], 36.0, places=4)
+
+        # 2. DriftAgent wind-speed data drift & model drift operate consistently in km/h
+        da = DriftAgent(ledger_store=self.ledger)
+        dd = da.evaluate_data_drift(
+            run_id="run_ws_dd",
+            live_df=ws_df,
+            reference_df=self.ref_df,
+            as_of_timestamp=pd.to_datetime(ws_df["timestamp"]).max(),
+        )
+        self.assertAlmostEqual(dd["wind_speed_10m"]["details"]["live_mean"], 36.0, places=2)
+
+        # Model drift: 10.0 m/s forecast matching 10.0 m/s observation -> 36 km/h vs 36 km/h -> RMSE == 0.0
+        matched_ts = pd.to_datetime(ws_df["timestamp"]).iloc[-4:].dt.strftime("%Y-%m-%dT%H:%M:%S")
+        ws_ledger = [
+            {
+                "run_id": f"valid_ws_{i}",
+                "metric": "Wind speed",
+                "forecast_value": 10.0,
+                "unit": "m/s",
+                "target_timestamp": ts,
+            }
+            for i, ts in enumerate(matched_ts)
+        ]
+        md = da.evaluate_model_drift(
+            run_id="run_ws_md",
+            actual_observations_df=ws_df,
+            forecast_ledger_records=ws_ledger,
+            as_of_timestamp=pd.to_datetime(ws_df["timestamp"]).max(),
+        )
+        self.assertEqual(md["Wind speed"]["status"], "evaluated")
+        self.assertAlmostEqual(md["Wind speed"]["details"]["recent_rmse"], 0.0, places=6)
+        self.assertEqual(md["Wind speed"]["details"]["evaluation_unit"], "km/h")
+        self.assertFalse(md["Wind speed"]["drift_detected"])
+
+        # Unavailable commit provenance in DriftAgent refuses to score legacy rows
+        unverified_prov = {
+            "commit_metadata_verified": False,
+            "error": "simulated error",
+            "post_fix_commit_count": 0,
+            "legacy_commit_count": 7,
+            "post_fix_windows_karachi": [],
+        }
+        md_blocked = da.evaluate_model_drift(
+            run_id="run_ws_blocked",
+            actual_observations_df=ws_df,
+            forecast_ledger_records=ws_ledger,
+            as_of_timestamp=pd.to_datetime(ws_df["timestamp"]).max(),
+            commit_provenance=unverified_prov,
+        )
+        self.assertEqual(md_blocked["Wind speed"]["status"], "insufficient_observations")
+        self.assertEqual(
+            md_blocked["Wind speed"]["details"]["rejection_reason"],
+            "commit_metadata_unavailable",
+        )
+
+    def test_18_fractional_precipitation_precision_isolated_raw_payload_and_rain_threshold(self):
+        import upload_to_hopworks
+
+        # Fractional precipitation values 0.1, 0.2, 0.3, 0.5 mm survive feature generation
+        frac_df = self.live_df.copy()
+        frac_vals = [0.1, 0.2, 0.3, 0.5]
+        frac_df["precipitation"] = 0.0
+        frac_df.iloc[-4:, frac_df.columns.get_loc("precipitation")] = frac_vals
+
+        transformed = transform_live_features_in_memory(frac_df)
+        self.assertEqual(transformed["precipitation"].dtype, np.float64)
+        self.assertTrue(
+            np.allclose(transformed["precipitation"].iloc[-4:].to_numpy(), frac_vals)
+        )
+
+        # Isolated raw_weather v2 payload casts to int64 WITHOUT mutating source weather_df
+        raw_src = frac_df[["timestamp", "temperature", "precipitation"]].copy()
+        raw_payload = upload_to_hopworks.prepare_raw_weather_payload(raw_src)
+        self.assertEqual(raw_payload["precipitation"].dtype, np.int64)
+        self.assertEqual(raw_src["precipitation"].dtype, np.float64)
+        self.assertTrue(np.allclose(raw_src["precipitation"].iloc[-4:].to_numpy(), frac_vals))
+
+        # Rain-event threshold (> 0.1 mm): 0.1 -> 0 (not > 0.1), 0.2/0.3/0.5 -> 1
+        da = DriftAgent(ledger_store=self.ledger)
+        matched_ts = pd.to_datetime(frac_df["timestamp"]).iloc[-4:].dt.strftime("%Y-%m-%dT%H:%M:%S")
+        # Perfect probabilities matching (0.1->0.0, 0.2->1.0, 0.3->1.0, 0.5->1.0) give Brier RMSE == 0.0
+        perfect_rain_ledger = [
+            {
+                "run_id": f"rain_{i}",
+                "metric": "Rain probability",
+                "forecast_value": 1.0 if p > 0.1 else 0.0,
+                "target_timestamp": ts,
+            }
+            for i, (ts, p) in enumerate(zip(matched_ts, frac_vals))
+        ]
+        md = da.evaluate_model_drift(
+            run_id="run_rain_thresh",
+            actual_observations_df=frac_df,
+            forecast_ledger_records=perfect_rain_ledger,
+            as_of_timestamp=pd.to_datetime(frac_df["timestamp"]).max(),
+        )
+        self.assertEqual(md["Rain probability"]["status"], "evaluated")
+        self.assertAlmostEqual(md["Rain probability"]["details"]["recent_rmse"], 0.0, places=6)
+
+        # ForecastAgent preserves naive_rain_24h = int(precip > 0.1) on 0.2 mm
+        fa = ForecastAgent(ledger_store=self.ledger, use_remote_hopsworks=False)
+        frac_02 = frac_df.copy()
+        frac_02.iloc[-1, frac_02.columns.get_loc("precipitation")] = 0.2
+        fc_02, _, _ = fa.generate_forecasts(
+            run_id="run_rain_02",
+            raw_df=frac_02,
+            as_of_timestamp=pd.to_datetime(frac_02["timestamp"]).max(),
+        )
+        self.assertAlmostEqual(fc_02["Precipitation"]["forecast_value"], 0.2, places=4)
+        self.assertEqual(fc_02["Rain probability"]["metadata"]["naive_24h_rain_occurrence"], 1)
+
+    def test_15_drift_agent_excludes_legacy_future_runs_future_obs_and_flags_uv_provenance(self):
+        drift_agent = DriftAgent(ledger_store=self.ledger)
+        base_df = self.live_df.copy()
+        base_df["timestamp"] = pd.to_datetime(base_df["timestamp"])
+        as_of_ts = base_df["timestamp"].max()
+
+        # Append future rows to live_df & verify data drift excludes them
+        future_rows = base_df.iloc[-5:].copy()
+        future_rows["timestamp"] = [
+            as_of_ts + pd.Timedelta(hours=i + 1) for i in range(5)
+        ]
+        future_rows["temperature"] = 99.0
+        mixed_df = pd.concat([base_df, future_rows], ignore_index=True)
+
+        dd = drift_agent.evaluate_data_drift(
+            run_id="run_dd_guard",
+            live_df=mixed_df,
+            reference_df=self.ref_df,
+            as_of_timestamp=as_of_ts,
+        )
+        self.assertEqual(dd["temperature_2m"]["details"]["excluded_future_rows"], 5)
+        self.assertLess(dd["temperature_2m"]["details"]["live_mean"], 40.0)
+
+        # Build legacy future-origin ledger entries whose target timestamps match base_df
+        matched_ts = base_df["timestamp"].iloc[-4:].dt.strftime("%Y-%m-%dT%H:%M:%S")
+        legacy_ledger = []
+        for idx, ts_str in enumerate(matched_ts):
+            # run_id timestamp is 4 days BEFORE feature_timestamp -> legacy future-origin
+            feat_ts = (pd.to_datetime(ts_str) - pd.Timedelta(hours=24)).isoformat()
+            legacy_ledger.append(
+                {
+                    "run_id": f"run_20261120T00000{idx}Z_legacy",
+                    "metric": "Temperature",
+                    "forecast_value": 99.0,
+                    "feature_timestamp": feat_ts,
+                    "target_timestamp": ts_str,
+                }
+            )
+            legacy_ledger.append(
+                {
+                    "run_id": f"run_20261124T00000{idx}Z_validuv",
+                    "metric": "UV",
+                    "forecast_value": 12.0,
+                    "feature_timestamp": feat_ts,
+                    "target_timestamp": ts_str,
+                }
+            )
+
+        md = drift_agent.evaluate_model_drift(
+            run_id="run_md_guard",
+            actual_observations_df=mixed_df,
+            forecast_ledger_records=legacy_ledger,
+            as_of_timestamp=as_of_ts,
+        )
+        # All 4 legacy Temperature forecasts must be excluded -> insufficient_observations
+        self.assertEqual(md["Temperature"]["status"], "insufficient_observations")
+        self.assertEqual(
+            md["Temperature"]["details"]["excluded_legacy_future_origin_forecasts"], 4
+        )
+        self.assertEqual(
+            md["Temperature"]["details"]["excluded_future_observation_rows"], 5
+        )
+        self.assertEqual(
+            md["Temperature"]["details"]["actual_verification_class"],
+            "reference_based_weather_evaluation",
+        )
+        # AQI provenance is CAMS proxy
+        self.assertEqual(
+            md["AQI"]["details"]["actual_verification_class"],
+            "proxy_cams_analysis_evaluation",
+        )
+        # UV has no verified ground sensor -> no_verified_ground_actuals, score=None
+        self.assertEqual(md["UV"]["status"], "no_verified_ground_actuals")
+        self.assertIsNone(md["UV"]["score"])
+        self.assertFalse(md["UV"]["drift_detected"])
+
+    def test_16_ledger_store_prefers_valid_runs_over_legacy_future_origin_runs(self):
+        legacy_dec7 = {
+            "run_id": "run_20261207T215515Z_legacy",
+            "metric": "AQI",
+            "forecast_value": 140.0,
+            "feature_timestamp": "2026-12-12T17:00:00",
+            "target_timestamp": "2026-12-13T17:00:00",
+            "metadata": {},
+        }
+        valid_dec9 = {
+            "run_id": "run_20261209T150000Z_valid",
+            "metric": "AQI",
+            "forecast_value": 120.0,
+            "feature_timestamp": "2026-12-09T20:00:00",
+            "target_timestamp": "2026-12-10T20:00:00",
+            "metadata": {},
+        }
+        reconstructed = LedgerStore.reconstruct_shared_state_from_ledger_records(
+            [legacy_dec7, valid_dec9],
+            source="test_mixed_ledger",
+        )
+        self.assertEqual(reconstructed["run_id"], "run_20261209T150000Z_valid")
+        self.assertEqual(reconstructed["target_timestamp"], "2026-12-10T20:00:00")
+
 
 if __name__ == "__main__":
     unittest.main()

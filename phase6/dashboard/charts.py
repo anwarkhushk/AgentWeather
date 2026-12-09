@@ -288,6 +288,7 @@ def build_live_timeseries_with_forecast(
     forecast_entry: dict[str, Any] | None,
     scale_factor: float = 1.0,
     live_source_label: str = "",
+    is_legacy_future_origin: bool = False,
 ) -> go.Figure:
     """
     Interactive live-window time series with explicit forecast-origin divider line
@@ -355,12 +356,12 @@ def build_live_timeseries_with_forecast(
         live_is_stale = gap_hours > MAX_TIMELINE_GAP_HOURS
         live_aligns_with_origin = abs(gap_hours) <= MAX_ORIGIN_ALIGNMENT_HOURS
 
-    # Plot observed window ONLY when not stale relative to forecast origin
+    # Plot historical reference window ONLY when not stale relative to forecast origin
     if not valid_live_df.empty and not live_is_stale:
         obs_name = (
-            f"Observed window ({live_source_label})"
+            f"Historical reference ({live_source_label})"
             if live_source_label
-            else "Observed window"
+            else "Historical reference window"
         )
         fig.add_trace(
             go.Scatter(
@@ -371,7 +372,7 @@ def build_live_timeseries_with_forecast(
                 line=dict(color=TEAL, width=2.2),
                 fill="tozeroy",
                 fillcolor="rgba(20, 184, 166, 0.08)",
-                hovertemplate="%{y:.2f} " + unit + "<extra>Observed</extra>",
+                hovertemplate="%{y:.2f} " + unit + "<extra>Reference</extra>",
             )
         )
 
@@ -386,7 +387,7 @@ def build_live_timeseries_with_forecast(
             fig.add_vrect(
                 x0=origin_ts,
                 x1=fc_ts,
-                fillcolor="rgba(56, 189, 248, 0.06)",
+                fillcolor="rgba(245, 158, 11, 0.07)" if is_legacy_future_origin else "rgba(56, 189, 248, 0.06)",
                 line_width=0,
                 layer="below",
             )
@@ -394,39 +395,44 @@ def build_live_timeseries_with_forecast(
                 x=origin_ts,
                 line_width=1.2,
                 line_dash="dot",
-                line_color="rgba(148, 163, 184, 0.55)",
+                line_color=AMBER if is_legacy_future_origin else "rgba(148, 163, 184, 0.55)",
             )
             fig.add_annotation(
                 x=origin_ts,
                 y=1.0,
                 yref="paper",
-                text="Forecast origin (t)",
+                text="Legacy future origin (t)" if is_legacy_future_origin else "Forecast origin (t)",
                 showarrow=False,
                 xanchor="right" if (not valid_live_df.empty and not live_is_stale) else "left",
                 xshift=-6 if (not valid_live_df.empty and not live_is_stale) else 6,
                 yshift=-6,
-                font=dict(size=10, color=MUTED_COLOR),
+                font=dict(size=10, color=AMBER if is_legacy_future_origin else MUTED_COLOR),
             )
 
             if anchor_val is not None:
-                # If live series was omitted (stale or empty), mark the observed origin point explicitly
+                # If live series was omitted (stale or empty), mark the origin point explicitly
                 if valid_live_df.empty or live_is_stale:
+                    origin_lbl = (
+                        "Legacy upstream API origin (t)"
+                        if is_legacy_future_origin
+                        else "Reference at origin (t)"
+                    )
                     fig.add_trace(
                         go.Scatter(
                             x=[origin_ts],
                             y=[anchor_val],
                             mode="markers+text",
-                            name="Observed at origin (t)",
+                            name=origin_lbl,
                             text=[f"{anchor_val:.2f} {unit}  "],
                             textposition="middle left",
-                            textfont=dict(size=10.5, color=TEAL),
+                            textfont=dict(size=10.5, color=AMBER if is_legacy_future_origin else TEAL),
                             marker=dict(
                                 size=10,
-                                color=TEAL,
+                                color=AMBER if is_legacy_future_origin else TEAL,
                                 symbol="circle",
                                 line=dict(color="#070D19", width=1.5),
                             ),
-                            hovertemplate="%{y:.2f} " + unit + "<extra>Observed at origin (t)</extra>",
+                            hovertemplate="%{y:.2f} " + unit + f"<extra>{origin_lbl}</extra>",
                         )
                     )
 
@@ -447,7 +453,7 @@ def build_live_timeseries_with_forecast(
                     x=[fc_ts],
                     y=[fc_val],
                     mode="markers+text",
-                    name="24h forecast (t + 24h)",
+                    name="AgentWeather +24h forecast",
                     text=[f"  {fc_val:.2f} {unit}"],
                     textposition="middle right",
                     textfont=dict(size=11, color=CYAN),
@@ -457,26 +463,31 @@ def build_live_timeseries_with_forecast(
                         symbol="diamond",
                         line=dict(color="#070D19", width=1.5),
                     ),
-                    hovertemplate="%{y:.2f} " + unit + "<extra>24h Forecast</extra>",
+                    hovertemplate="%{y:.2f} " + unit + "<extra>AgentWeather +24h Forecast</extra>",
                 )
             )
 
-    if live_is_stale and pd.notna(last_live_ts):
+    if is_legacy_future_origin:
         subtitle = (
-            f"Recent observation series omitted (local snapshot ended {last_live_ts.strftime('%Y-%m-%d %H:%M')}); "
+            "Legacy pre-fix forecast run (upstream future API origin) · "
+            "Historical reference rows > latest ingestion commit are excluded"
+        )
+    elif live_is_stale and pd.notna(last_live_ts):
+        subtitle = (
+            f"Historical reference series omitted (ended {last_live_ts.strftime('%Y-%m-%d %H:%M')}); "
             "showing latest forecast origin and +24h target only"
         )
     elif valid_live_df.empty and fc_val is not None:
-        subtitle = "Observation history unavailable; showing latest forecast origin and +24h target only"
+        subtitle = "Historical reference series unavailable; showing latest forecast origin and +24h target only"
     else:
         src_note = f"Source: {live_source_label} · " if live_source_label else ""
-        subtitle = f"{src_note}Shaded region separates observed history from the 24-hour-ahead forecast horizon"
+        subtitle = f"{src_note}Shaded region separates past/current reference data from the AgentWeather +24h forecast"
 
     fig.update_yaxes(title=f"{metric_label} ({unit})")
     fig.update_xaxes(title="Timestamp (Asia/Karachi)")
     return _apply_saas_layout(
         fig,
-        title=f"{metric_label} — live observations & 24-hour forecast",
+        title=f"{metric_label} — historical reference & 24-hour ML forecast",
         subtitle=subtitle,
         height=390,
         hovermode="x unified",

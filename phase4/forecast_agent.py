@@ -23,12 +23,40 @@ from phase4.config import (
     WEATHER_SARIMAX_FEATURES,
 )
 from phase4.feature_adapter import (
+    MS_TO_KMH,
+    POST_FIX_INGESTION_CUTOFF_UTC,
     degrees_to_compass,
+    extract_hudi_commit_provenance,
+    filter_verified_reference_rows,
     transform_live_features_in_memory,
     validate_model_feature_schemas,
 )
 from phase4.ledger_store import LedgerStore
 from phase4.state import AgentWeatherState, ForecastEntry
+
+STALE_INPUT_THRESHOLD_HOURS = 3.0
+
+METRIC_DATA_PROVENANCE = {
+    "AQI": "open_meteo_cams_aqi_analysis_estimate",
+    "Temperature": "openweather_current_station_plus_open_meteo_nwp_analysis",
+    "Humidity": "openweather_current_station_plus_open_meteo_nwp_analysis",
+    "Precipitation": "openweather_current_station_plus_open_meteo_nwp_analysis",
+    "Rain probability": "openweather_current_plus_open_meteo_model_probability",
+    "UV": "open_meteo_radiative_model_uv_estimate",
+    "Wind speed": "openweather_current_station_plus_open_meteo_nwp_analysis",
+    "Wind direction": "openweather_current_station_plus_open_meteo_nwp_analysis",
+}
+
+
+def _current_karachi_hour() -> pd.Timestamp:
+    return pd.Timestamp.now(tz="Asia/Karachi").tz_localize(None).floor("h")
+
+
+def _normalize_to_karachi_naive(ts_val: Any) -> pd.Timestamp:
+    ts = pd.to_datetime(ts_val)
+    if ts.tzinfo is not None:
+        return ts.tz_convert("Asia/Karachi").tz_localize(None)
+    return ts
 
 
 class ForecastAgent:
@@ -64,8 +92,10 @@ class ForecastAgent:
         self.use_remote_hopsworks = bool(use_remote_hopsworks)
         self.feature_store = feature_store
         self.model_registry = model_registry
+        self.post_fix_cutoff_utc = POST_FIX_INGESTION_CUTOFF_UTC
         self._loaded_models: dict[str, Any] = {}
         self._last_raw_features_df: pd.DataFrame | None = None
+        self._last_commit_provenance: dict[str, Any] | None = None
 
     def _ensure_remote_hopsworks_connected(self) -> None:
         """
@@ -116,6 +146,7 @@ class ForecastAgent:
         If `use_remote_hopsworks=True`, reads `weather_features` v2 from Hopsworks.
         Otherwise loads `merged_data.csv` as an explicitly labeled offline backup.
         """
+        self._last_commit_provenance = None
         if live_df is not None:
             return live_df.copy(), "injected_dataframe"
 
@@ -131,6 +162,9 @@ class ForecastAgent:
                     f"Feature Group '{LIVE_FEATURES_FG_NAME}' v{LIVE_FEATURES_FG_VERSION} "
                     "not found in Hopsworks Feature Store."
                 )
+            self._last_commit_provenance = extract_hudi_commit_provenance(
+                fg, post_fix_cutoff_utc=self.post_fix_cutoff_utc
+            )
             df = fg.read()
             if df is None or len(df) == 0:
                 raise RuntimeError(
@@ -267,37 +301,130 @@ class ForecastAgent:
         self,
         run_id: str,
         raw_df: pd.DataFrame | None = None,
+        as_of_timestamp: pd.Timestamp | str | None = None,
     ) -> tuple[dict[str, ForecastEntry], dict[str, Any], str]:
         """
         Produce 24-hour-ahead point forecasts for all 8 required metrics.
+        Rejects future-dated rows (`timestamp > as_of_karachi.floor('h')`) and,
+        in remote Hopsworks mode, enforces verified post-fix Hudi commit refresh
+        windows (`floor('h')` ceiling, zero silent fallback if commit metadata is
+        unavailable or if only legacy pre-fix commits exist). Validates a contiguous
+        24-hour LSTM sequence and computes `target_timestamp = feature_timestamp + 24h`.
         Returns (forecasts_dict, latest_features_summary, feature_source).
         """
         selection, promotion, rain_meta = self.load_selection_and_promotion_metadata()
         models = self._load_registry_models()
 
         raw_features_df, feature_source = self.fetch_latest_raw_features(raw_df)
-        self._last_raw_features_df = raw_features_df.copy()
         reference_medians = dict(
             models["weather_multimetric_lstm"]["prep"].get("feature_medians", {})
         )
 
-        transformed_df = transform_live_features_in_memory(
+        as_of_karachi = (
+            _current_karachi_hour()
+            if as_of_timestamp is None
+            else _normalize_to_karachi_naive(as_of_timestamp).floor("h")
+        )
+        commit_provenance = self._last_commit_provenance if raw_df is None else None
+
+        transformed_all = transform_live_features_in_memory(
             raw_features_df, reference_medians=reference_medians
         )
+        transformed_all = (
+            transformed_all.drop_duplicates(subset=["timestamp"], keep="last")
+            .sort_values("timestamp")
+            .reset_index(drop=True)
+        )
+
+        transformed_df, prov_audit = filter_verified_reference_rows(
+            transformed_all,
+            as_of_karachi=as_of_karachi,
+            commit_provenance=commit_provenance,
+        )
+
+        if prov_audit.get("rejection_reason") == "commit_metadata_unavailable":
+            detail = (commit_provenance or {}).get("error") or "unavailable"
+            raise RuntimeError(
+                f"Hopsworks Hudi commit metadata unavailable for {LIVE_FEATURES_FG_NAME} v{LIVE_FEATURES_FG_VERSION} "
+                f"({detail}); refusing silent fallback that could admit legacy forecast-derived rows."
+            )
+        if prov_audit.get("rejection_reason") == "no_post_fix_ingestion_commits":
+            raise ValueError(
+                f"Hopsworks {LIVE_FEATURES_FG_NAME} v{LIVE_FEATURES_FG_VERSION} contains only legacy pre-fix "
+                f"commits (0 post-fix commits after {(commit_provenance or {}).get('post_fix_cutoff_utc')}); "
+                "refusing to generate operational forecasts from legacy forecast-derived rows."
+            )
+
+        excluded_future_rows = int(prov_audit["excluded_future_rows"])
+        excluded_post_commit_legacy_rows = int(prov_audit["excluded_post_commit_legacy_rows"])
+        excluded_pre_fix_legacy_rows = int(prov_audit["excluded_pre_fix_legacy_rows"])
+        effective_ceiling = pd.to_datetime(prov_audit["effective_ceiling_karachi"])
+        commit_ceiling_str = (
+            commit_provenance.get("latest_post_fix_commit_karachi")
+            if isinstance(commit_provenance, dict)
+            else None
+        )
+
+        if len(transformed_df) < LSTM_SEQUENCE_LENGTH:
+            raise ValueError(
+                f"Insufficient verified post-fix feature rows at or before {effective_ceiling.isoformat()}: "
+                f"found {len(transformed_df)}, require at least {LSTM_SEQUENCE_LENGTH} contiguous hourly rows "
+                f"(excluded_future_rows={excluded_future_rows}, "
+                f"excluded_post_commit_legacy_rows={excluded_post_commit_legacy_rows}, "
+                f"excluded_pre_fix_legacy_rows={excluded_pre_fix_legacy_rows})."
+            )
+
         schema_checks = validate_model_feature_schemas(transformed_df)
         if not all(schema_checks.values()):
             raise ValueError(
                 f"Transformed feature schema validation failed: {schema_checks}"
             )
 
+        seq_df = transformed_df.iloc[-LSTM_SEQUENCE_LENGTH:].copy()
+        ts_diffs = seq_df["timestamp"].diff().dropna()
+        if not (ts_diffs == pd.Timedelta(hours=1)).all():
+            bad_steps = sorted({str(d) for d in ts_diffs[ts_diffs != pd.Timedelta(hours=1)]})
+            raise ValueError(
+                f"Trailing {LSTM_SEQUENCE_LENGTH}-hour input sequence is not contiguous hourly "
+                f"(detected timestamp step(s): {bad_steps}); refusing forecast."
+            )
+
+        # Keep strictly eligible verified raw rows in state for downstream DriftAgent
+        raw_filtered, _ = filter_verified_reference_rows(
+            raw_features_df,
+            as_of_karachi=as_of_karachi,
+            commit_provenance=commit_provenance,
+        )
+        self._last_raw_features_df = raw_filtered
+
         latest_row_df = transformed_df.iloc[[-1]].copy()
         latest_row = transformed_df.iloc[-1]
-        seq_df = transformed_df.iloc[-LSTM_SEQUENCE_LENGTH:].copy()
 
         feature_ts = pd.to_datetime(latest_row["timestamp"])
+        if feature_ts > as_of_karachi:
+            raise ValueError(
+                f"Refusing future-dated forecast origin {feature_ts.isoformat()} > {as_of_karachi.isoformat()}."
+            )
         target_ts = feature_ts + pd.Timedelta(hours=FORECAST_HORIZON_HOURS)
         feature_ts_str = feature_ts.isoformat()
         target_ts_str = target_ts.isoformat()
+
+        input_age_hours = round(
+            max(0.0, (as_of_karachi - feature_ts).total_seconds() / 3600.0), 2
+        )
+        input_data_stale = bool(input_age_hours > STALE_INPUT_THRESHOLD_HOURS)
+        shared_provenance_meta = {
+            "origin_cutoff_karachi": effective_ceiling.isoformat(),
+            "as_of_karachi": as_of_karachi.isoformat(),
+            "feature_commit_karachi": commit_ceiling_str,
+            "commit_metadata_verified": prov_audit["commit_metadata_verified"],
+            "input_age_hours": input_age_hours,
+            "input_data_stale": input_data_stale,
+            "excluded_future_rows": excluded_future_rows,
+            "excluded_post_commit_legacy_rows": excluded_post_commit_legacy_rows,
+            "excluded_pre_fix_legacy_rows": excluded_pre_fix_legacy_rows,
+            "contiguous_hourly_sequence_verified": True,
+        }
 
         # 1. AQI 24h-ahead forecast via aqi_lstm v1
         aqi_bundle = models["aqi_lstm"]
@@ -363,8 +490,13 @@ class ForecastAgent:
         )
 
         # 7. Wind speed 24h-ahead forecast via Naive baseline (selected on validation)
-        wind_speed_naive = float(max(0.0, float(latest_row["wind_speed_10m"])))
-        wind_speed_sarimax_comp = float(
+        #    Note: `wind_speed_10m` is converted to km/h in feature_adapter for trained ML
+        #    models, while operational Wind speed outputs and AlertAgent thresholds stay in m/s.
+        if "wind_speed" in latest_row.index and pd.notna(latest_row["wind_speed"]):
+            wind_speed_naive = float(max(0.0, float(latest_row["wind_speed"])))
+        else:
+            wind_speed_naive = float(max(0.0, float(latest_row["wind_speed_10m"]) / MS_TO_KMH))
+        wind_speed_sarimax_comp_kmh = float(
             max(
                 0.0,
                 self._predict_sarimax_single_step(
@@ -372,6 +504,7 @@ class ForecastAgent:
                 ),
             )
         )
+        wind_speed_sarimax_comp = wind_speed_sarimax_comp_kmh / MS_TO_KMH
 
         # 8. Wind direction 24h-ahead forecast via weather_multimetric_lstm v1
         w_lstm = models["weather_multimetric_lstm"]["model"]
@@ -527,9 +660,12 @@ class ForecastAgent:
                 "selection_status": promotion["Wind speed"]["status"],
                 "metadata": {
                     "validation_RMSE": selection["Wind speed"]["validation_RMSE"],
+                    "validation_RMSE_unit": "km/h",
                     "current_observed_value": wind_speed_naive,
+                    "current_observed_kmh": round(float(latest_row["wind_speed_10m"]), 4),
                     "registered_comparison_model": "wind_speed_sarimax_v1",
                     "comparison_model_prediction": round(wind_speed_sarimax_comp, 4),
+                    "comparison_model_prediction_kmh": round(wind_speed_sarimax_comp_kmh, 4),
                     "note": "Naive 24h persistence selected on validation; comparison model not promoted.",
                 },
             },
@@ -557,11 +693,30 @@ class ForecastAgent:
             },
         }
 
+        for metric_name, entry in forecasts.items():
+            entry_meta = dict(entry.get("metadata") or {})
+            entry_meta.update(shared_provenance_meta)
+            entry_meta["data_provenance"] = METRIC_DATA_PROVENANCE.get(
+                metric_name, "historical_reference_data"
+            )
+            entry["metadata"] = entry_meta
+
         summary = {
             "feature_timestamp": feature_ts_str,
             "target_timestamp": target_ts_str,
             "window_rows_transformed": int(len(transformed_df)),
             "schema_checks": schema_checks,
+            "as_of_karachi": as_of_karachi.isoformat(),
+            "origin_cutoff_karachi": effective_ceiling.isoformat(),
+            "feature_commit_karachi": commit_ceiling_str,
+            "commit_provenance": commit_provenance,
+            "commit_metadata_verified": prov_audit["commit_metadata_verified"],
+            "input_age_hours": input_age_hours,
+            "input_data_stale": input_data_stale,
+            "excluded_future_rows": excluded_future_rows,
+            "excluded_post_commit_legacy_rows": excluded_post_commit_legacy_rows,
+            "excluded_pre_fix_legacy_rows": excluded_pre_fix_legacy_rows,
+            "contiguous_hourly_sequence_verified": True,
             "latest_observations": {
                 "us_aqi": float(latest_row["us_aqi"]),
                 "pm2_5": float(latest_row["pm2_5"]),
@@ -569,6 +724,7 @@ class ForecastAgent:
                 "temperature_2m": float(latest_row["temperature_2m"]),
                 "relative_humidity_2m": float(latest_row["relative_humidity_2m"]),
                 "pressure_msl": float(latest_row["pressure_msl"]),
+                "wind_speed_ms": wind_speed_naive,
                 "wind_speed_10m": float(latest_row["wind_speed_10m"]),
                 "wind_direction_10m": float(latest_row["wind_direction_10m"]),
                 "precipitation": float(latest_row["precipitation"]),

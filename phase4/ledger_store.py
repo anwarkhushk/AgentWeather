@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import re
 from typing import Any
 import pandas as pd
 
@@ -103,6 +104,26 @@ class LedgerStore:
 
         return normalized  # type: ignore[return-value]
 
+    @staticmethod
+    def _is_legacy_future_origin_record(
+        rec: dict[str, Any], tolerance_hours: float = 2.0
+    ) -> bool:
+        run_id = str(rec.get("run_id") or "").strip()
+        match = re.match(r"^run_(\d{8}T\d{6}Z)_", run_id)
+        feat_raw = rec.get("feature_timestamp")
+        if not match or not feat_raw:
+            return False
+        try:
+            run_utc = pd.to_datetime(match.group(1), format="%Y%m%dT%H%M%SZ", utc=True)
+            feat_ts = pd.to_datetime(feat_raw)
+            if feat_ts.tzinfo is None:
+                feat_utc = feat_ts.tz_localize("Asia/Karachi").tz_convert("UTC")
+            else:
+                feat_utc = feat_ts.tz_convert("UTC")
+            return bool(feat_utc > run_utc + pd.Timedelta(hours=tolerance_hours))
+        except Exception:
+            return False
+
     @classmethod
     def reconstruct_shared_state_from_ledger_records(
         cls,
@@ -113,6 +134,8 @@ class LedgerStore:
         Reconstruct the previous run's shared forecast state (`run_id`,
         `feature_timestamp`, `target_timestamp`, `forecasts`) from Forecast
         Ledger records without altering the Forecast Ledger schema.
+        Strictly prefers valid non-future-origin runs over legacy pre-fix
+        future-origin runs so legacy runs cannot shadow newer valid runs.
         """
         valid_records = [
             cls._normalize_ledger_record(r)
@@ -122,8 +145,13 @@ class LedgerStore:
         if not valid_records:
             return {}
 
+        non_legacy_records = [
+            r for r in valid_records if not cls._is_legacy_future_origin_record(r)
+        ]
+        pool = non_legacy_records if non_legacy_records else valid_records
+
         run_order: dict[str, tuple[pd.Timestamp, str, int]] = {}
-        for idx, rec in enumerate(valid_records):
+        for idx, rec in enumerate(pool):
             r_id = str(rec["run_id"])
             raw_ts = rec.get("target_timestamp") or rec.get("feature_timestamp") or "1970-01-01T00:00:00Z"
             try:
@@ -142,7 +170,7 @@ class LedgerStore:
 
         latest_run_id = max(run_order.keys(), key=lambda k: run_order[k])
         latest_records = [
-            r for r in valid_records if str(r.get("run_id")) == latest_run_id
+            r for r in pool if str(r.get("run_id")) == latest_run_id
         ]
         forecasts_by_metric = {
             str(r["metric"]): r for r in latest_records if r.get("metric")

@@ -36,6 +36,7 @@ from charts import (
 from data_loader import (
     METRIC_COLUMN_MAP,
     METRIC_ORDER,
+    METRIC_PROVENANCE_LABELS,
     degrees_to_compass,
     extract_latest_forecasts,
     extract_weather_report,
@@ -135,6 +136,13 @@ def render_overview(
         else ("Drift: unavailable", "neutral")
     )
 
+    is_legacy_run = bool(meta.get("latest_run_is_legacy_future_origin"))
+    origin_pill = (
+        (f"Legacy future origin: {feat_ts}", "warn")
+        if is_legacy_run
+        else (f"Reference origin: {feat_ts}", "neutral")
+    )
+
     st.markdown(
         page_header_html(
             eyebrow="Karachi · 24.86°N, 67.00°E · Live intelligence",
@@ -142,7 +150,7 @@ def render_overview(
             description="24-hour-ahead forecasts across all six meteorological and air-quality metrics, synthesized with verified Phase 3 models and Phase 4 agentic monitoring.",
             pills=[
                 (f"Source: {source_lbl}", source_tone),
-                (f"Observed origin: {feat_ts}", "neutral"),
+                origin_pill,
                 (f"Target (+24h): {target_ts}", "info"),
                 alert_pill,
                 drift_pill,
@@ -150,6 +158,17 @@ def render_overview(
         ),
         unsafe_allow_html=True,
     )
+
+    if is_legacy_run:
+        st.markdown(
+            notice_html(
+                "Legacy pre-fix forecast run displayed (awaiting next fixed hourly run)",
+                f"Stored run `{run_id}` predates the Phase 1 current-hour ceiling fix and used a future-dated upstream API forecast origin (`{feat_ts}`). "
+                "Once the fixed hourly ingestion and Phase 4 pipeline execute, valid current-origin forecasts automatically take priority without deleting historical records.",
+                tone="warn",
+            ),
+            unsafe_allow_html=True,
+        )
 
     if not forecasts:
         st.markdown(
@@ -368,6 +387,11 @@ def render_overview(
             }
         )
     st.markdown(metric_strip_html(strip_items), unsafe_allow_html=True)
+    st.caption(
+        "Data provenance: Weather inputs anchor current station measurements (OpenWeather /data/2.5/weather) "
+        "to past-hour NWP analysis (Open-Meteo); AQI uses Open-Meteo CAMS atmospheric analysis estimates; "
+        "UV and live precipitation probability are model-derived; +24h targets are AgentWeather Phase 3 ML/baseline forecasts."
+    )
 
     # --- 24-Hour Scalar Forecast Outlook Chart ---
     st.plotly_chart(
@@ -388,9 +412,11 @@ def render_forecast_analytics(
     exp_bundle: dict[str, Any],
     hist_loader_fn: Any,
 ) -> None:
-    forecasts, _ = extract_latest_forecasts(ops_bundle)
+    forecasts, fc_meta = extract_latest_forecasts(ops_bundle)
     selection = model_meta.get("selection") or {}
     promotion = model_meta.get("promotion") or {}
+    live_prov = ops_bundle.get("live_provenance") or {}
+    is_legacy_run = bool(fc_meta.get("latest_run_is_legacy_future_origin"))
 
     live_src_lbl = ops_bundle.get("live_source_label", "Local merged_data.csv")
     live_src_tone = (
@@ -473,7 +499,7 @@ def render_forecast_analytics(
         comp_pred = (fc_entry.get("metadata") or {}).get("comparison_model_prediction") if fc_entry else None
         comp_model = prom_info.get("registered_comparison_model", "comparison_sarimax")
         extra_unit = (
-            " Live OpenWeatherMap wind speed is in m/s (matching the Naive output), while historical Open-Meteo archive wind_speed_10m is in km/h."
+            " Live station/NWP wind speed is in m/s (matching the Naive output), while historical Open-Meteo archive wind_speed_10m is in km/h."
             if selected_metric == "Wind speed"
             else ""
         )
@@ -503,7 +529,7 @@ def render_forecast_analytics(
     unit_for_live = "%" if selected_metric == "Rain probability" else spec["live_unit"]
 
     if live_df.empty and not fc_entry:
-        st.warning("Live observation window and latest forecast are both unavailable.")
+        st.warning("Historical reference window and latest forecast are both unavailable.")
     else:
         st.plotly_chart(
             build_live_timeseries_with_forecast(
@@ -514,9 +540,19 @@ def render_forecast_analytics(
                 forecast_entry=fc_entry,
                 scale_factor=scale,
                 live_source_label=live_src_lbl,
+                is_legacy_future_origin=is_legacy_run,
             ),
             width="stretch",
         )
+        prov_parts = [f"Provenance ({selected_metric}): {METRIC_PROVENANCE_LABELS.get(selected_metric, 'Historical reference data')}."]
+        excl_fut = int(live_prov.get("excluded_future_rows_count") or 0)
+        excl_post = int(live_prov.get("excluded_post_commit_legacy_rows_count") or 0)
+        excl_pre = int(live_prov.get("excluded_pre_fix_legacy_rows_count") or 0)
+        if excl_fut > 0 or excl_post > 0 or excl_pre > 0:
+            prov_parts.append(
+                f"Excluded {excl_fut} future-dated, {excl_post} post-commit legacy, and {excl_pre} pre-fix legacy row(s) from historical reference chart."
+            )
+        st.caption(" ".join(prov_parts))
 
     # Optional Historical Archive + Validation Comparison split
     show_hist = st.toggle("Show holdout historical archive context (2025)", value=True, key="fa_show_hist")
@@ -1475,34 +1511,43 @@ def render_drift_monitoring(ops_bundle: dict[str, Any]) -> None:
 
             if "wind_speed_10m" in latest_data["metric"].values:
                 ws_row = latest_data[latest_data["metric"] == "wind_speed_10m"].iloc[0]
-                st.caption(
-                    f"Diagnostic note: `wind_speed_10m` exhibits the highest KS statistic ({ws_row['ks_statistic']:.4f}; "
-                    f"live mean {ws_row['live_mean']:.2f} vs. reference {ws_row['reference_mean']:.2f}) due to the documented "
-                    "m/s (OpenWeatherMap live) vs. km/h (Open-Meteo historical) unit difference. Because its mean z-score shift "
-                    f"({ws_row['mean_zscore_shift']:.2f}) remains below 2.50, its recorded status is `drift_detected=False`."
-                )
+                if pd.notna(ws_row["live_mean"]) and float(ws_row["live_mean"]) < 7.0:
+                    st.caption(
+                        f"Diagnostic note: This pre-fix recorded run shows `wind_speed_10m` KS={ws_row['ks_statistic']:.4f} "
+                        f"(live mean {ws_row['live_mean']:.2f} vs. reference {ws_row['reference_mean']:.2f}) from before "
+                        "the Phase 4 m/s → km/h feature-adapter unit fix. Subsequent runs compare both distributions in km/h."
+                    )
 
     with t_model:
         if latest_model.empty:
             st.info("No model_drift entries recorded for the latest run.")
         else:
-            md_display = latest_model[
-                [
-                    "metric",
-                    "status",
-                    "score",
-                    "threshold",
-                    "matched_observations",
-                    "min_required_observations",
-                    "validation_rmse_baseline",
-                    "drift_detected",
-                    "action_taken",
-                ]
-            ].copy()
-            md_display["score"] = md_display["score"].apply(
-                lambda v: "Unavailable (awaiting actuals)" if pd.isna(v) else f"{float(v):.4f}"
-            )
+            md_cols = [
+                "metric",
+                "status",
+                "score",
+                "threshold",
+                "matched_observations",
+                "min_required_observations",
+                "validation_rmse_baseline",
+                "drift_detected",
+                "action_taken",
+            ]
+            if "actual_verification_class" in latest_model.columns and latest_model["actual_verification_class"].notna().any():
+                md_cols.insert(2, "actual_verification_class")
+            md_display = latest_model[md_cols].copy()
+            md_display["score"] = [
+                "N/A (no ground UV sensor)"
+                if str(st_v) == "no_verified_ground_actuals"
+                else ("Unavailable (awaiting actuals)" if pd.isna(sc_v) else f"{float(sc_v):.4f}")
+                for sc_v, st_v in zip(md_display["score"], md_display["status"])
+            ]
             st.dataframe(md_display, width="stretch", hide_index=True)
+            st.caption(
+                "Evaluation provenance: Weather metrics are evaluated against station-anchored NWP reference data; "
+                "AQI uses Open-Meteo CAMS analysis proxy; UV is radiative model output with no ground sensor (`no_verified_ground_actuals`). "
+                "Legacy future-origin forecast runs are excluded from RMSE scoring."
+            )
 
     with t_hist:
         f1, f2 = st.columns(2)

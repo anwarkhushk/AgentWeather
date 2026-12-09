@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+import re
 from typing import Any
 
 import numpy as np
@@ -114,7 +115,7 @@ METRIC_COLUMN_MAP: dict[str, dict[str, Any]] = {
         "hist_col": "wind_speed_10m",
         "hist_target_col": "target_wind_speed_24h",
         "unit": "m/s",
-        "live_unit": "m/s (OpenWeatherMap)",
+        "live_unit": "m/s (Station + NWP)",
         "hist_unit": "km/h (Open-Meteo archive)",
         "decimals": 2,
     },
@@ -364,9 +365,153 @@ def _format_utc_iso(ts_val: Any) -> str | None:
         return str(ts_val)
 
 
+_RUN_ID_TS_RE = re.compile(r"^run_(\d{8}T\d{6}Z)_")
+
+POST_FIX_INGESTION_CUTOFF_UTC = pd.Timestamp("2026-12-09T15:00:00Z")
+POST_FIX_REFRESH_WINDOW_HOURS = 72
+MIN_POST_FIX_COMMIT_ROWS = 24
+
+METRIC_PROVENANCE_LABELS: dict[str, str] = {
+    "AQI": "Open-Meteo CAMS atmospheric analysis estimate (not a ground AQI monitor)",
+    "Temperature": "OpenWeather current station observation + Open-Meteo past-hour NWP analysis",
+    "Humidity": "OpenWeather current station observation + Open-Meteo past-hour NWP analysis",
+    "Precipitation": "OpenWeather current station observation + Open-Meteo past-hour NWP analysis",
+    "Rain probability": "Open-Meteo model-derived probability (live reference) · AgentWeather RF v1 (+24h)",
+    "UV": "Open-Meteo radiative model UV estimate (no ground UV sensor available)",
+    "Wind speed": "OpenWeather current station + Open-Meteo past-hour NWP analysis (m/s)",
+    "Wind direction": "OpenWeather current station + Open-Meteo past-hour NWP analysis",
+}
+
+
+def _current_karachi_hour() -> pd.Timestamp:
+    return pd.Timestamp.now(tz="Asia/Karachi").tz_localize(None).floor("h")
+
+
+def parse_run_id_utc(run_id: Any) -> pd.Timestamp | None:
+    if not run_id:
+        return None
+    match = _RUN_ID_TS_RE.match(str(run_id).strip())
+    if not match:
+        return None
+    try:
+        return pd.to_datetime(match.group(1), format="%Y%m%dT%H%M%SZ", utc=True)
+    except Exception:
+        return None
+
+
+def is_legacy_future_origin_record(
+    rec: dict[str, Any], tolerance_hours: float = 2.0
+) -> bool:
+    """
+    Identify pre-fix legacy forecast records whose `feature_timestamp` was ahead
+    of the pipeline's execution timestamp encoded in `run_id` (+ tolerance).
+    """
+    run_utc = parse_run_id_utc(rec.get("run_id"))
+    feat_raw = rec.get("feature_timestamp")
+    if run_utc is None or not feat_raw:
+        return False
+    try:
+        feat_utc = _parse_utc_timestamp(feat_raw)
+        if feat_utc <= pd.Timestamp("1971-01-01T00:00:00Z"):
+            return False
+        return bool(feat_utc > run_utc + pd.Timedelta(hours=tolerance_hours))
+    except Exception:
+        return False
+
+
+def extract_hudi_commit_provenance(
+    feature_group: Any,
+    post_fix_cutoff_utc: pd.Timestamp = POST_FIX_INGESTION_CUTOFF_UTC,
+    refresh_window_hours: int = POST_FIX_REFRESH_WINDOW_HOURS,
+    min_commit_rows: int = MIN_POST_FIX_COMMIT_ROWS,
+) -> dict[str, Any]:
+    """
+    Read-only extraction of Hopsworks Hudi commit provenance for `weather_features` v2.
+    Matches Phase 4 `extract_hudi_commit_provenance()` semantics exactly:
+    - Uses `floor('h')` (never `ceil('h')`) aligned with Phase 1 hourly ceiling.
+    - Distinguishes legacy pre-fix commits (`<= post_fix_cutoff_utc`) from verified
+      post-fix commits (`> post_fix_cutoff_utc` with >= 24 written rows).
+    - Never silently treats unavailable commit metadata as verified.
+    """
+    provenance: dict[str, Any] = {
+        "commit_metadata_verified": False,
+        "error": None,
+        "post_fix_cutoff_utc": post_fix_cutoff_utc.isoformat(),
+        "post_fix_commit_count": 0,
+        "legacy_commit_count": 0,
+        "partial_post_fix_commit_count": 0,
+        "latest_any_commit_karachi": None,
+        "latest_post_fix_commit_karachi": None,
+        "latest_post_fix_ceiling_karachi": None,
+        "post_fix_windows_karachi": [],
+    }
+    try:
+        commit_details = feature_group.commit_details()
+    except Exception as exc:
+        provenance["error"] = f"{type(exc).__name__}: {exc}"
+        return provenance
+
+    if not isinstance(commit_details, dict) or not commit_details:
+        provenance["error"] = "Hopsworks commit_details() returned empty or non-dict metadata."
+        return provenance
+
+    all_commits_khi: list[pd.Timestamp] = []
+    post_fix_commits_khi: list[pd.Timestamp] = []
+    windows: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+
+    for details in commit_details.values():
+        if not isinstance(details, dict):
+            continue
+        committed_on = str(details.get("committedOn") or "").strip()
+        if len(committed_on) < 14 or not committed_on[:14].isdigit():
+            continue
+        utc_ts = pd.to_datetime(committed_on[:14], format="%Y%m%d%H%M%S", utc=True)
+        khi_ts = utc_ts.tz_convert("Asia/Karachi").tz_localize(None)
+        all_commits_khi.append(khi_ts)
+
+        if utc_ts <= post_fix_cutoff_utc:
+            provenance["legacy_commit_count"] += 1
+            continue
+
+        has_row_counts = ("rowsInserted" in details) or ("rowsUpdated" in details)
+        rows_written = int(details.get("rowsInserted") or 0) + int(details.get("rowsUpdated") or 0)
+        if has_row_counts and rows_written < min_commit_rows:
+            provenance["partial_post_fix_commit_count"] += 1
+            continue
+
+        post_fix_commits_khi.append(khi_ts)
+        c_floor = khi_ts.floor("h")
+        windows.append((c_floor - pd.Timedelta(hours=int(refresh_window_hours)), c_floor))
+
+    if not all_commits_khi:
+        provenance["error"] = "No valid committedOn timestamps found in Hopsworks commit_details()."
+        return provenance
+
+    provenance["commit_metadata_verified"] = True
+    provenance["latest_any_commit_karachi"] = max(all_commits_khi).isoformat()
+    provenance["post_fix_commit_count"] = len(post_fix_commits_khi)
+
+    if post_fix_commits_khi:
+        latest_pf = max(post_fix_commits_khi)
+        provenance["latest_post_fix_commit_karachi"] = latest_pf.isoformat()
+        provenance["latest_post_fix_ceiling_karachi"] = latest_pf.floor("h").isoformat()
+        provenance["post_fix_windows_karachi"] = [
+            (w_start.isoformat(), w_end.isoformat()) for w_start, w_end in sorted(windows)
+        ]
+
+    return provenance
+
+
 def _select_latest_run_id_from_ledger(ledger_records: list[dict[str, Any]]) -> str | None:
-    """Select the newest run_id chronologically by (target_timestamp, feature_timestamp, run_id)."""
-    best_by_run: dict[str, tuple[pd.Timestamp, pd.Timestamp, str]] = {}
+    """
+    Select the newest valid run_id chronologically by (target_timestamp,
+    feature_timestamp, run_id). Strictly prefers valid non-future-origin runs
+    over legacy pre-fix future-origin runs so legacy runs cannot shadow new
+    valid runs. Falls back to the newest legacy run only if no valid run exists.
+    """
+    valid_by_run: dict[str, tuple[pd.Timestamp, pd.Timestamp, str]] = {}
+    legacy_by_run: dict[str, tuple[pd.Timestamp, pd.Timestamp, str]] = {}
+
     for rec in ledger_records:
         if not isinstance(rec, dict):
             continue
@@ -376,12 +521,38 @@ def _select_latest_run_id_from_ledger(ledger_records: list[dict[str, Any]]) -> s
         tgt_ts = _parse_utc_timestamp(rec.get("target_timestamp"))
         feat_ts = _parse_utc_timestamp(rec.get("feature_timestamp"))
         key = (tgt_ts, feat_ts, run_id)
-        prev = best_by_run.get(run_id)
+        bucket = legacy_by_run if is_legacy_future_origin_record(rec) else valid_by_run
+        prev = bucket.get(run_id)
         if prev is None or key > prev:
-            best_by_run[run_id] = key
-    if not best_by_run:
-        return None
-    return max(best_by_run.keys(), key=lambda rid: best_by_run[rid])
+            bucket[run_id] = key
+
+    if valid_by_run:
+        return max(valid_by_run.keys(), key=lambda rid: valid_by_run[rid])
+    if legacy_by_run:
+        return max(legacy_by_run.keys(), key=lambda rid: legacy_by_run[rid])
+    return None
+
+
+def summarize_ledger_run_validity(ledger_records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize valid vs. legacy future-origin runs across a forecast ledger."""
+    valid_runs: set[str] = set()
+    legacy_runs: set[str] = set()
+    for rec in ledger_records:
+        if not isinstance(rec, dict):
+            continue
+        rid = _to_optional_str(rec.get("run_id"))
+        if not rid:
+            continue
+        if is_legacy_future_origin_record(rec):
+            legacy_runs.add(rid)
+        else:
+            valid_runs.add(rid)
+    valid_runs -= legacy_runs
+    return {
+        "valid_run_count": len(valid_runs),
+        "legacy_future_origin_run_count": len(legacy_runs),
+        "legacy_run_ids": sorted(legacy_runs),
+    }
 
 
 def normalize_forecast_ledger_df(df: pd.DataFrame) -> list[dict[str, Any]]:
@@ -530,6 +701,9 @@ def reconstruct_remote_shared_state(
         any(bool(d.get("drift_detected")) for d in run_drifts) if run_drifts else None
     )
 
+    run_validity = summarize_ledger_run_validity(ledger_records)
+    latest_is_legacy = any(is_legacy_future_origin_record(r) for r in latest_ledger)
+
     return {
         "run_id": latest_run_id,
         "run_type": None,
@@ -551,28 +725,55 @@ def reconstruct_remote_shared_state(
         "retrain_triggered": None,
         "node_statuses": {},
         "state_source": "hopsworks_feature_store",
+        "latest_run_is_legacy_future_origin": latest_is_legacy,
+        "valid_run_count": run_validity["valid_run_count"],
+        "legacy_future_origin_run_count": run_validity["legacy_future_origin_run_count"],
     }
 
 
-def normalize_live_observations_df(
+def normalize_live_observations_with_provenance(
     df: pd.DataFrame,
     window_hours: int | None = DEFAULT_LIVE_WINDOW_HOURS,
-) -> tuple[pd.DataFrame, str | None]:
+    as_of_karachi: pd.Timestamp | None = None,
+    commit_provenance: dict[str, Any] | None = None,
+) -> tuple[pd.DataFrame, dict[str, Any], str | None]:
     """
     Normalize a live observations DataFrame (from Hopsworks `weather_features` v2
-    or local `merged_data.csv`):
-    - Verify required observation columns exist for all 8 dashboard metrics.
-    - Convert UTC/aware timestamps to Asia/Karachi timezone-naive datetime64[ns]
-      so timestamps align consistently with forecast_ledger and merged_data.csv.
-    - Sort chronologically, drop invalid timestamps, and deduplicate by timestamp.
-    - Retain the most recent `window_hours` observation window when requested.
+    or local `merged_data.csv`) using the exact same verified provenance boundaries
+    as Phase 4 ForecastAgent and DriftAgent:
+    - Strictly excludes future rows (`> as_of_karachi.floor('h')`).
+    - When `commit_provenance` is provided (remote Hopsworks mode):
+      * Never silently admits unverified rows if `commit_metadata_verified` is False.
+      * Never presents legacy pre-fix commits (`post_fix_commit_count == 0`) as
+        verified current reference observations.
+      * Admits ONLY rows `<= min(as_of_floor, latest_post_fix_commit.floor('h'))`
+        that fall inside a verified post-fix commit refresh window `[c_floor - 72h, c_floor]`.
+    Returns `(normalized_df, provenance_info, error_str)`.
     """
+    provenance: dict[str, Any] = {
+        "as_of_karachi": None,
+        "latest_commit_karachi": None,
+        "effective_ceiling_karachi": None,
+        "commit_metadata_verified": None,
+        "post_fix_commit_count": None,
+        "legacy_commit_count": None,
+        "has_verified_post_fix_data": None,
+        "rejection_reason": None,
+        "excluded_future_rows_count": 0,
+        "excluded_post_commit_legacy_rows_count": 0,
+        "excluded_pre_fix_legacy_rows_count": 0,
+        "future_api_max_timestamp": None,
+    }
     if df is None or df.empty:
-        return pd.DataFrame(), "Live observations DataFrame is empty."
+        return pd.DataFrame(), provenance, "Live observations DataFrame is empty."
 
     missing_cols = [c for c in REQUIRED_LIVE_OBSERVATION_COLUMNS if c not in df.columns]
     if missing_cols:
-        return pd.DataFrame(), f"Missing required live observation column(s): {', '.join(missing_cols)}"
+        return (
+            pd.DataFrame(),
+            provenance,
+            f"Missing required live observation column(s): {', '.join(missing_cols)}",
+        )
 
     out = df.copy()
     ts = pd.to_datetime(out["timestamp"], errors="coerce")
@@ -581,9 +782,84 @@ def normalize_live_observations_df(
     out["timestamp"] = ts
     out = out.dropna(subset=["timestamp"])
     if out.empty:
-        return pd.DataFrame(), "Live observations contain no valid timestamps."
+        return pd.DataFrame(), provenance, "Live observations contain no valid timestamps."
 
     out = out.sort_values("timestamp").drop_duplicates(subset=["timestamp"], keep="last").reset_index(drop=True)
+
+    now_khi = _current_karachi_hour() if as_of_karachi is None else pd.to_datetime(as_of_karachi)
+    if now_khi.tzinfo is not None:
+        now_khi = now_khi.tz_convert("Asia/Karachi").tz_localize(None)
+    now_khi = now_khi.floor("h")
+    provenance["as_of_karachi"] = now_khi.isoformat()
+
+    future_mask = out["timestamp"] > now_khi
+    provenance["excluded_future_rows_count"] = int(future_mask.sum())
+    if future_mask.any():
+        provenance["future_api_max_timestamp"] = out.loc[future_mask, "timestamp"].max().isoformat()
+
+    if commit_provenance is not None:
+        verified = bool(commit_provenance.get("commit_metadata_verified"))
+        pf_count = int(commit_provenance.get("post_fix_commit_count") or 0)
+        leg_count = int(commit_provenance.get("legacy_commit_count") or 0)
+        provenance["commit_metadata_verified"] = verified
+        provenance["post_fix_commit_count"] = pf_count
+        provenance["legacy_commit_count"] = leg_count
+        provenance["latest_commit_karachi"] = (
+            commit_provenance.get("latest_post_fix_commit_karachi")
+            or commit_provenance.get("latest_any_commit_karachi")
+        )
+
+        if not verified:
+            provenance["has_verified_post_fix_data"] = False
+            provenance["rejection_reason"] = "commit_metadata_unavailable"
+            provenance["excluded_pre_fix_legacy_rows_count"] = int((out["timestamp"] <= now_khi).sum())
+            return (
+                pd.DataFrame(),
+                provenance,
+                f"Hopsworks commit metadata unavailable ({commit_provenance.get('error') or 'unknown'}); "
+                "refusing to display unverified rows as current reference observations.",
+            )
+
+        windows_raw = commit_provenance.get("post_fix_windows_karachi") or []
+        latest_pf_str = commit_provenance.get("latest_post_fix_ceiling_karachi")
+        if pf_count == 0 or not windows_raw or not latest_pf_str:
+            provenance["has_verified_post_fix_data"] = False
+            provenance["rejection_reason"] = "no_post_fix_ingestion_commits"
+            provenance["excluded_pre_fix_legacy_rows_count"] = int((out["timestamp"] <= now_khi).sum())
+            return (
+                pd.DataFrame(),
+                provenance,
+                "Hopsworks weather_features v2 contains only legacy pre-fix forecast-derived commits "
+                f"(latest commit {provenance['latest_commit_karachi']}); awaiting first corrected hourly ingestion.",
+            )
+
+        commit_floor = pd.to_datetime(latest_pf_str).floor("h")
+        effective_ceiling = min(now_khi, commit_floor)
+        provenance["effective_ceiling_karachi"] = effective_ceiling.isoformat()
+        provenance["has_verified_post_fix_data"] = True
+
+        in_any_window = pd.Series(False, index=out.index)
+        for w_start_raw, w_end_raw in windows_raw:
+            w_start = pd.to_datetime(w_start_raw)
+            w_end = pd.to_datetime(w_end_raw)
+            in_any_window = in_any_window | ((out["timestamp"] >= w_start) & (out["timestamp"] <= w_end))
+
+        post_commit_mask = (out["timestamp"] <= now_khi) & (out["timestamp"] > effective_ceiling)
+        pre_fix_mask = (out["timestamp"] <= effective_ceiling) & (~in_any_window)
+        provenance["excluded_post_commit_legacy_rows_count"] = int(post_commit_mask.sum())
+        provenance["excluded_pre_fix_legacy_rows_count"] = int(pre_fix_mask.sum())
+
+        out = out[(out["timestamp"] <= effective_ceiling) & in_any_window].reset_index(drop=True)
+    else:
+        provenance["effective_ceiling_karachi"] = now_khi.isoformat()
+        out = out[out["timestamp"] <= now_khi].reset_index(drop=True)
+
+    if out.empty:
+        return (
+            pd.DataFrame(),
+            provenance,
+            f"No verified reference rows available at or before {provenance['effective_ceiling_karachi']}.",
+        )
 
     # Ensure numeric metric columns are numeric (preserving real NaNs without fabricating 0s)
     for col in REQUIRED_LIVE_OBSERVATION_COLUMNS:
@@ -595,7 +871,23 @@ def normalize_live_observations_df(
         cutoff = max_ts - pd.Timedelta(hours=int(window_hours))
         out = out[out["timestamp"] >= cutoff].reset_index(drop=True)
 
-    return out, None
+    return out, provenance, None
+
+
+def normalize_live_observations_df(
+    df: pd.DataFrame,
+    window_hours: int | None = DEFAULT_LIVE_WINDOW_HOURS,
+    as_of_karachi: pd.Timestamp | None = None,
+    commit_provenance: dict[str, Any] | None = None,
+) -> tuple[pd.DataFrame, str | None]:
+    """Backward-compatible wrapper returning `(normalized_df, error_str)`."""
+    out, _, err = normalize_live_observations_with_provenance(
+        df=df,
+        window_hours=window_hours,
+        as_of_karachi=as_of_karachi,
+        commit_provenance=commit_provenance,
+    )
+    return out, err
 
 
 def load_hopsworks_operational_bundle(
@@ -629,22 +921,25 @@ def load_hopsworks_operational_bundle(
 
     warnings: dict[str, str] = {}
 
-    def _read_fg_df(fg_name: str, fg_version: int) -> pd.DataFrame:
+    def _read_fg_df(
+        fg_name: str, fg_version: int, collect_commit: bool = False
+    ) -> tuple[pd.DataFrame, dict[str, Any] | None]:
         try:
             fg = fs.get_feature_group(name=fg_name, version=fg_version)
             if fg is None:
                 warnings[fg_name] = f"Feature Group '{fg_name}' v{fg_version} was not found."
-                return pd.DataFrame()
+                return pd.DataFrame(), None
+            commit_prov = extract_hudi_commit_provenance(fg) if collect_commit else None
             df = fg.read()
-            return df if isinstance(df, pd.DataFrame) else pd.DataFrame()
+            return (df if isinstance(df, pd.DataFrame) else pd.DataFrame()), commit_prov
         except Exception as exc:
             warnings[fg_name] = _sanitize_error_message(exc, [api_key])
-            return pd.DataFrame()
+            return pd.DataFrame(), None
 
-    ledger_df = _read_fg_df(*HOPSWORKS_FORECAST_LEDGER_FG)
-    calls_df = _read_fg_df(*HOPSWORKS_AGENT_CALL_LOG_FG)
-    drift_df = _read_fg_df(*HOPSWORKS_DRIFT_LOG_FG)
-    live_raw_df = _read_fg_df(*HOPSWORKS_LIVE_FEATURES_FG)
+    ledger_df, _ = _read_fg_df(*HOPSWORKS_FORECAST_LEDGER_FG)
+    calls_df, _ = _read_fg_df(*HOPSWORKS_AGENT_CALL_LOG_FG)
+    drift_df, _ = _read_fg_df(*HOPSWORKS_DRIFT_LOG_FG)
+    live_raw_df, live_commit_prov = _read_fg_df(*HOPSWORKS_LIVE_FEATURES_FG, collect_commit=True)
 
     ledger_records = normalize_forecast_ledger_df(ledger_df)
     call_records, failure_records = normalize_agent_call_log_df(calls_df)
@@ -654,17 +949,34 @@ def load_hopsworks_operational_bundle(
         detail = "; ".join(f"{k}: {v}" for k, v in warnings.items()) or "All three Feature Groups returned 0 rows."
         raise RuntimeError(f"Hopsworks returned no operational records ({detail})")
 
-    # Normalize remote live observations with automatic fallback to local merged_data.csv
-    live_df, live_norm_err = normalize_live_observations_df(live_raw_df)
+    # Normalize remote live observations strictly within verified post-fix commit refresh windows
+    live_df, live_provenance, live_norm_err = normalize_live_observations_with_provenance(
+        live_raw_df,
+        commit_provenance=live_commit_prov,
+    )
     if live_norm_err is None and not live_df.empty:
         live_data_source = "hopsworks"
-        live_source_label = "Hopsworks weather_features v2 (read-only)"
+        live_source_label = "Hopsworks weather_features v2 (verified post-fix)"
         live_fallback_active = False
         live_fallback_reason = None
+    elif live_provenance.get("rejection_reason") in (
+        "no_post_fix_ingestion_commits",
+        "commit_metadata_unavailable",
+    ):
+        # Do NOT silently mask unverified/legacy remote state with local CSV as if it were live
+        live_df = pd.DataFrame()
+        live_data_source = "hopsworks_legacy_unverified"
+        live_source_label = (
+            "Hopsworks weather_features v2 (legacy pre-fix only)"
+            if live_provenance.get("rejection_reason") == "no_post_fix_ingestion_commits"
+            else "Hopsworks weather_features v2 (commit metadata unverified)"
+        )
+        live_fallback_active = True
+        live_fallback_reason = live_norm_err
     else:
         fallback_detail = warnings.get("weather_features") or live_norm_err or "Unavailable"
         local_live_df, local_live_err = load_live_merged_data(root=root)
-        live_df = local_live_df
+        live_df, live_provenance, _ = normalize_live_observations_with_provenance(local_live_df)
         live_data_source = "local_fallback"
         live_source_label = "Local merged_data.csv fallback"
         live_fallback_active = True
@@ -688,6 +1000,7 @@ def load_hopsworks_operational_bundle(
         "agent_failure_log": failure_records,
         "drift_log": drift_records,
         "live_observations": live_df,
+        "live_provenance": live_provenance,
         "live_data_source": live_data_source,
         "live_source_label": live_source_label,
         "live_fallback_active": live_fallback_active,
@@ -710,7 +1023,10 @@ def load_phase4_operational_bundle(
     call_records, call_err = _safe_read_jsonl(storage_dir / "agent_call_log.jsonl")
     failure_records, failure_err = _safe_read_jsonl(storage_dir / "agent_failure_log.jsonl")
     drift_records, drift_err = _safe_read_jsonl(storage_dir / "drift_log.jsonl")
-    live_df, live_err = load_live_merged_data(root=root)
+    raw_live_df, live_err = load_live_merged_data(root=root)
+    live_df, live_provenance, norm_err = normalize_live_observations_with_provenance(raw_live_df)
+    if live_err is None and norm_err is not None and raw_live_df.empty:
+        live_err = norm_err
 
     return {
         "shared_state": shared_state,
@@ -719,6 +1035,7 @@ def load_phase4_operational_bundle(
         "agent_failure_log": failure_records,
         "drift_log": drift_records,
         "live_observations": live_df,
+        "live_provenance": live_provenance,
         "live_data_source": "local_csv",
         "live_source_label": "Local merged_data.csv",
         "live_fallback_active": False,
@@ -793,11 +1110,22 @@ def extract_latest_forecasts(bundle: dict[str, Any]) -> tuple[dict[str, dict[str
     """
     state = bundle.get("shared_state")
     data_source = bundle.get("data_source", "local_jsonl")
+    ledger = bundle.get("forecast_ledger", [])
+    run_validity = summarize_ledger_run_validity(ledger)
     if isinstance(state, dict) and isinstance(state.get("forecasts"), dict) and state["forecasts"]:
         source_desc = (
             "hopsworks:forecast_ledger_v1"
             if data_source == "hopsworks" or state.get("state_source") == "hopsworks_feature_store"
             else "phase4_storage/shared_state.json"
+        )
+        state_is_legacy = bool(
+            state.get("latest_run_is_legacy_future_origin")
+            or is_legacy_future_origin_record(
+                {
+                    "run_id": state.get("run_id"),
+                    "feature_timestamp": state.get("feature_timestamp"),
+                }
+            )
         )
         meta = {
             "source": source_desc,
@@ -812,15 +1140,20 @@ def extract_latest_forecasts(bundle: dict[str, Any]) -> tuple[dict[str, dict[str
             "new_alerts_triggered": state.get("new_alerts_triggered"),
             "drift_detected": state.get("drift_detected"),
             "retrain_triggered": state.get("retrain_triggered"),
+            "latest_run_is_legacy_future_origin": state_is_legacy,
+            "valid_run_count": state.get("valid_run_count", run_validity["valid_run_count"]),
+            "legacy_future_origin_run_count": state.get(
+                "legacy_future_origin_run_count", run_validity["legacy_future_origin_run_count"]
+            ),
         }
         return state["forecasts"], meta
 
-    ledger = bundle.get("forecast_ledger", [])
     latest_run_id = _select_latest_run_id_from_ledger(ledger)
     if latest_run_id:
         latest_entries = [r for r in ledger if r.get("run_id") == latest_run_id]
         forecasts = {str(r["metric"]): r for r in latest_entries if r.get("metric")}
         first = latest_entries[-1] if latest_entries else {}
+        latest_is_legacy = any(is_legacy_future_origin_record(r) for r in latest_entries)
         meta = {
             "source": (
                 "hopsworks:forecast_ledger_v1"
@@ -838,6 +1171,9 @@ def extract_latest_forecasts(bundle: dict[str, Any]) -> tuple[dict[str, dict[str
             "new_alerts_triggered": None,
             "drift_detected": None,
             "retrain_triggered": None,
+            "latest_run_is_legacy_future_origin": latest_is_legacy,
+            "valid_run_count": run_validity["valid_run_count"],
+            "legacy_future_origin_run_count": run_validity["legacy_future_origin_run_count"],
         }
         return forecasts, meta
 
@@ -854,6 +1190,9 @@ def extract_latest_forecasts(bundle: dict[str, Any]) -> tuple[dict[str, dict[str
         "new_alerts_triggered": None,
         "drift_detected": None,
         "retrain_triggered": None,
+        "latest_run_is_legacy_future_origin": False,
+        "valid_run_count": run_validity["valid_run_count"],
+        "legacy_future_origin_run_count": run_validity["legacy_future_origin_run_count"],
     }
 
 
@@ -971,6 +1310,11 @@ def flatten_drift_records(drift_records: list[dict[str, Any]]) -> pd.DataFrame:
                 "matched_observations": details.get("matched_observations"),
                 "min_required_observations": details.get("min_required_observations"),
                 "validation_rmse_baseline": details.get("validation_rmse_baseline"),
+                "actual_verification_class": details.get("actual_verification_class"),
+                "actual_data_provenance": details.get("actual_data_provenance"),
+                "excluded_legacy_future_origin_forecasts": details.get(
+                    "excluded_legacy_future_origin_forecasts"
+                ),
                 "note": details.get("note"),
             }
         )
