@@ -1,7 +1,9 @@
 import json
 from pathlib import Path
 import re
-from typing import Any
+import time
+from typing import Any, Callable
+import numpy as np
 import pandas as pd
 
 from phase4.config import (
@@ -15,6 +17,52 @@ from phase4.config import (
     PHASE4_STORAGE_DIR,
 )
 from phase4.state import AgentCallLogEntry, DriftLogEntry, ForecastEntry
+
+ACTIVE_JOB_STATES = {
+    "INITIALIZING",
+    "RUNNING",
+    "ACCEPTED",
+    "NEW",
+    "NEW_SAVING",
+    "SUBMITTED",
+    "AGGREGATING_LOGS",
+    "STARTING_APP_MASTER",
+}
+TERMINAL_ERROR_STATES = {
+    "FAILED",
+    "KILLED",
+    "FRAMEWORK_FAILURE",
+    "APP_MASTER_START_FAILED",
+    "INITIALIZATION_FAILED",
+}
+
+# Strict wall-clock budgets compatible with the 45-minute GitHub Actions timeout
+REMOTE_RUN_BUDGET_SECONDS = 600.0
+REMOTE_PER_FG_BUDGET_SECONDS = 300.0
+ACTIVE_JOB_WAIT_SECONDS = 180.0
+ACTIVE_JOB_POLL_INTERVAL_SECONDS = 10.0
+RETRY_BACKOFF_SECONDS = (20.0, 40.0)
+MIN_EXECUTION_HEADROOM_SECONDS = 15.0
+
+
+def _is_job_execution_exception(exc: BaseException) -> bool:
+    try:
+        from hopsworks.client.exceptions import JobExecutionException
+
+        if isinstance(exc, JobExecutionException):
+            return True
+    except Exception:
+        pass
+    return type(exc).__name__ == "JobExecutionException"
+
+
+def _is_missing_job_exception(exc: BaseException) -> bool:
+    msg = str(exc).lower()
+    return (
+        "no materialization job" in msg
+        or "no executions found" in msg
+        or (type(exc).__name__ == "FeatureStoreException" and "materialization job" in msg)
+    )
 
 
 class LedgerStore:
@@ -33,6 +81,10 @@ class LedgerStore:
         storage_dir: Path | str = PHASE4_STORAGE_DIR,
         enable_remote_writes: bool | None = None,
         feature_store: Any = None,
+        remote_run_budget_seconds: float = REMOTE_RUN_BUDGET_SECONDS,
+        remote_per_fg_budget_seconds: float = REMOTE_PER_FG_BUDGET_SECONDS,
+        clock_fn: Callable[[], float] = time.monotonic,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ):
         self.storage_dir = Path(storage_dir)
         self.storage_dir.mkdir(parents=True, exist_ok=True)
@@ -43,6 +95,12 @@ class LedgerStore:
             else bool(enable_remote_writes)
         )
         self.feature_store = feature_store
+        self.remote_run_budget_seconds = float(remote_run_budget_seconds)
+        self.remote_per_fg_budget_seconds = float(remote_per_fg_budget_seconds)
+        self._clock_fn = clock_fn
+        self._sleep_fn = sleep_fn
+        # Shared run-level deadline initialized on first remote write; never reset between writes
+        self._remote_run_deadline: float | None = None
 
         self.forecast_ledger_path = self.storage_dir / "forecast_ledger.jsonl"
         self.agent_call_log_path = self.storage_dir / "agent_call_log.jsonl"
@@ -393,6 +451,507 @@ class LedgerStore:
 
         return df
 
+    @staticmethod
+    def _get_materialization_job_safe(feature_group: Any) -> Any | None:
+        try:
+            return feature_group.materialization_job
+        except Exception as exc:
+            if _is_missing_job_exception(exc):
+                return None
+            raise
+
+    @staticmethod
+    def _has_active_execution(mat_job: Any) -> tuple[bool, str]:
+        if mat_job is None:
+            return False, "no_job"
+        try:
+            execs = mat_job.get_executions() or []
+        except Exception:
+            execs = []
+        for ex in execs[:3]:
+            state = str(getattr(ex, "state", "") or "").upper()
+            final_status = str(getattr(ex, "final_status", "") or "").upper()
+            success = getattr(ex, "success", None)
+            if state in ACTIVE_JOB_STATES or (
+                final_status == "UNDEFINED"
+                and success is None
+                and state not in TERMINAL_ERROR_STATES
+                and state != "FINISHED"
+            ):
+                return True, f"id={getattr(ex, 'id', '?')}, state={state}, final_status={final_status}"
+        if not execs:
+            try:
+                final_state = str(mat_job.get_final_state() or "").upper()
+                if final_state == "UNDEFINED":
+                    return True, "final_state=UNDEFINED"
+            except Exception:
+                pass
+        return False, "idle"
+
+    @classmethod
+    def _wait_for_no_active_materialization(
+        cls,
+        feature_group: Any,
+        deadline: float,
+        max_wait_seconds: float = ACTIVE_JOB_WAIT_SECONDS,
+        poll_interval_seconds: float = ACTIVE_JOB_POLL_INTERVAL_SECONDS,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        mat_job = cls._get_materialization_job_safe(feature_group)
+        if mat_job is None:
+            return
+        wait_deadline = min(deadline, clock_fn() + max_wait_seconds)
+        while True:
+            active, detail = cls._has_active_execution(mat_job)
+            if not active:
+                return
+            remaining = wait_deadline - clock_fn()
+            if remaining <= 0:
+                raise TimeoutError(
+                    f"Timed out waiting for active materialization job on "
+                    f"'{getattr(feature_group, 'name', 'unknown')}' ({detail})."
+                )
+            sleep_fn(min(poll_interval_seconds, remaining))
+
+    @staticmethod
+    def _snapshot_commit_details(feature_group: Any) -> dict[str, dict[str, Any]]:
+        try:
+            details = feature_group.commit_details()
+            return dict(details) if isinstance(details, dict) else {}
+        except Exception:
+            return {}
+
+    @classmethod
+    def _run_materialization_with_deadline(
+        cls,
+        mat_job: Any,
+        deadline: float,
+        poll_interval_seconds: float = 5.0,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> None:
+        remaining = deadline - clock_fn()
+        if remaining <= MIN_EXECUTION_HEADROOM_SECONDS:
+            raise TimeoutError(
+                f"Insufficient remaining time budget ({remaining:.1f}s) to retry materialization job "
+                f"'{getattr(mat_job, 'name', 'unknown')}'."
+            )
+
+        config = getattr(mat_job, "config", None) or {}
+        default_args = config.get("defaultArgs", "") if isinstance(config, dict) else ""
+        execution = mat_job.run(args=default_args, await_termination=False)
+
+        if execution is None:
+            while True:
+                active, detail = cls._has_active_execution(mat_job)
+                if not active:
+                    break
+                rem = deadline - clock_fn()
+                if rem <= 0:
+                    raise TimeoutError(
+                        f"Timed out waiting for concurrent materialization job "
+                        f"'{getattr(mat_job, 'name', 'unknown')}' ({detail})."
+                    )
+                sleep_fn(min(poll_interval_seconds, rem))
+            execs = mat_job.get_executions() or []
+            if execs:
+                latest = execs[0]
+                if getattr(latest, "success", None) is False or str(getattr(latest, "final_status", "")).upper() in TERMINAL_ERROR_STATES:
+                    from hopsworks.client.exceptions import JobExecutionException
+
+                    raise JobExecutionException(
+                        f"Concurrent materialization execution {getattr(latest, 'id', '?')} failed "
+                        f"(state={getattr(latest, 'state', '?')}, final_status={getattr(latest, 'final_status', '?')})."
+                    )
+            return
+
+        rem_wait = max(1.0, deadline - clock_fn())
+        if hasattr(execution, "await_termination"):
+            execution.await_termination(timeout=rem_wait)
+
+        exec_id = getattr(execution, "id", None)
+        latest_exec = execution
+        try:
+            execs = mat_job.get_executions() or []
+            if exec_id is not None:
+                for ex in execs:
+                    if getattr(ex, "id", None) == exec_id:
+                        latest_exec = ex
+                        break
+            elif execs:
+                latest_exec = execs[0]
+        except Exception:
+            pass
+
+        success = getattr(latest_exec, "success", None)
+        final_status = str(getattr(latest_exec, "final_status", "") or "").upper()
+        state = str(getattr(latest_exec, "state", "") or "").upper()
+
+        if success is True or final_status == "SUCCEEDED" or (
+            state == "FINISHED" and final_status not in TERMINAL_ERROR_STATES and success is not False
+        ):
+            return
+        if success is False or final_status in TERMINAL_ERROR_STATES or state in TERMINAL_ERROR_STATES:
+            from hopsworks.client.exceptions import JobExecutionException
+
+            raise JobExecutionException(
+                f"Materialization job '{getattr(mat_job, 'name', 'unknown')}' execution {exec_id} failed "
+                f"(state={state}, final_status={final_status})."
+            )
+        raise TimeoutError(
+            f"Materialization job '{getattr(mat_job, 'name', 'unknown')}' execution {exec_id} did not reach "
+            f"terminal success within deadline (state={state}, final_status={final_status}, success={success})."
+        )
+
+    @staticmethod
+    def _normalize_ts_utc_seconds(series: pd.Series) -> pd.Series:
+        ts = pd.to_datetime(series, errors="coerce")
+        if ts.dt.tz is None:
+            return ts.dt.tz_localize("UTC").dt.floor("s")
+        return ts.dt.tz_convert("UTC").dt.floor("s")
+
+    @classmethod
+    def _build_key_tuples(
+        cls,
+        df: pd.DataFrame,
+        primary_key: list[str],
+        ts_columns: set[str],
+    ) -> list[tuple[Any, ...]]:
+        cols: list[list[Any]] = []
+        for col in primary_key:
+            if col in ts_columns:
+                vals = cls._normalize_ts_utc_seconds(df[col]).tolist()
+            else:
+                vals = df[col].astype(str).tolist()
+            cols.append(vals)
+        return list(zip(*cols))
+
+    @classmethod
+    def _verify_persisted_records(
+        cls,
+        feature_group: Any,
+        expected_df: pd.DataFrame,
+        fg_name: str,
+        primary_key: list[str],
+        event_time: str,
+        before_commits: dict[str, dict[str, Any]],
+    ) -> tuple[bool, dict[str, Any]]:
+        """
+        Verify persisted records in Hopsworks beyond job exit status and aggregate
+        row counts. Never applies weather_features minimum-row thresholds to small
+        agent log batches; verifies every expected primary key, timestamp, and
+        metric/status value (distinguishing legitimate no-ops from failed or
+        incomplete publication).
+        """
+        after_commits = cls._snapshot_commit_details(feature_group)
+        new_keys = [k for k in after_commits if k not in before_commits]
+        new_rows_written = sum(
+            int((after_commits[k] or {}).get("rowsInserted") or 0)
+            + int((after_commits[k] or {}).get("rowsUpdated") or 0)
+            for k in new_keys
+        )
+
+        persisted_df = feature_group.read()
+        if persisted_df is None or len(persisted_df) == 0:
+            return False, {
+                "reason": "feature_group_read_empty",
+                "new_commits": len(new_keys),
+                "new_rows_written": new_rows_written,
+                "expected_records": len(expected_df),
+            }
+
+        ts_cols = {c for c in (event_time, "feature_timestamp") if c in expected_df.columns}
+        missing_pk_cols = [c for c in primary_key if c not in persisted_df.columns]
+        if missing_pk_cols:
+            return False, {
+                "reason": "persisted_missing_primary_key_columns",
+                "missing_columns": missing_pk_cols,
+            }
+
+        exp = expected_df.copy()
+        exp["_pk_tuple"] = cls._build_key_tuples(exp, primary_key, ts_cols)
+        exp = exp.drop_duplicates(subset=["_pk_tuple"], keep="last")
+
+        pers = persisted_df.copy()
+        pers["_pk_tuple"] = cls._build_key_tuples(pers, primary_key, ts_cols)
+        pers = pers.drop_duplicates(subset=["_pk_tuple"], keep="last")
+
+        expected_key_set = set(exp["_pk_tuple"])
+        persisted_key_set = set(pers["_pk_tuple"])
+        missing_keys = expected_key_set - persisted_key_set
+        if missing_keys:
+            reason = (
+                "incomplete_forecast_publication"
+                if fg_name == FORECAST_LEDGER_FG_NAME
+                else "missing_expected_records"
+            )
+            return False, {
+                "reason": reason,
+                "expected_records": len(expected_key_set),
+                "missing_records": len(missing_keys),
+                "missing_sample": [str(k) for k in sorted(missing_keys)[:5]],
+                "new_commits": len(new_keys),
+                "new_rows_written": new_rows_written,
+            }
+
+        exp_idx = exp.set_index("_pk_tuple")
+        pers_idx = pers.set_index("_pk_tuple")
+        matched_keys = list(exp_idx.index)
+
+        # Verify event_time (and feature_timestamp for forecast_ledger) match on all expected keys
+        for ts_col in sorted(ts_cols):
+            if ts_col in pers_idx.columns:
+                e_ts = cls._normalize_ts_utc_seconds(exp_idx.loc[matched_keys, ts_col]).to_numpy()
+                p_ts = cls._normalize_ts_utc_seconds(pers_idx.loc[matched_keys, ts_col]).to_numpy()
+                if not np.array_equal(e_ts, p_ts):
+                    return False, {
+                        "reason": f"persisted_timestamp_mismatch:{ts_col}",
+                        "expected_records": len(expected_key_set),
+                        "new_commits": len(new_keys),
+                        "new_rows_written": new_rows_written,
+                    }
+
+        # Verify key payload fields to distinguish legitimate no-op from stale values
+        if fg_name == FORECAST_LEDGER_FG_NAME and "forecast_value" in exp_idx.columns and "forecast_value" in pers_idx.columns:
+            e_vals = pd.to_numeric(exp_idx.loc[matched_keys, "forecast_value"], errors="coerce").to_numpy(dtype=float)
+            p_vals = pd.to_numeric(pers_idx.loc[matched_keys, "forecast_value"], errors="coerce").to_numpy(dtype=float)
+            if not np.all(np.isclose(e_vals, p_vals, rtol=1e-4, atol=1e-3, equal_nan=True)):
+                return False, {
+                    "reason": "forecast_value_mismatch",
+                    "expected_records": len(expected_key_set),
+                    "new_commits": len(new_keys),
+                    "new_rows_written": new_rows_written,
+                }
+        elif "status" in exp_idx.columns and "status" in pers_idx.columns:
+            e_st = exp_idx.loc[matched_keys, "status"].astype(str).to_numpy()
+            p_st = pers_idx.loc[matched_keys, "status"].astype(str).to_numpy()
+            if not np.array_equal(e_st, p_st):
+                return False, {
+                    "reason": "persisted_status_mismatch",
+                    "expected_records": len(expected_key_set),
+                    "new_commits": len(new_keys),
+                    "new_rows_written": new_rows_written,
+                }
+
+        is_noop = new_rows_written == 0
+        return True, {
+            "reason": "verified_legitimate_noop" if is_noop else "verified_persisted",
+            "is_noop": is_noop,
+            "verified_records": len(expected_key_set),
+            "new_commits": len(new_keys),
+            "new_rows_written": new_rows_written,
+        }
+
+    @staticmethod
+    def _require_deadline_headroom(
+        deadline: float,
+        clock_fn: Callable[[], float],
+        stage: str,
+        fg_name: str,
+        fg_version: int,
+        required_seconds: float = MIN_EXECUTION_HEADROOM_SECONDS,
+    ) -> float:
+        remaining = deadline - clock_fn()
+        if remaining <= required_seconds:
+            raise TimeoutError(
+                f"Time budget exhausted before {stage} for {fg_name} v{fg_version} "
+                f"(remaining={remaining:.1f}s, required>{required_seconds:.1f}s)."
+            )
+        return remaining
+
+    @classmethod
+    def _resolve_materialization_job(
+        cls, insert_result: Any, fg: Any, fg_name: str, fg_version: int
+    ) -> Any:
+        mat_job = None
+        if isinstance(insert_result, tuple) and len(insert_result) > 0 and insert_result[0] is not None:
+            mat_job = insert_result[0]
+        if mat_job is None:
+            mat_job = cls._get_materialization_job_safe(fg)
+        if mat_job is None:
+            raise RuntimeError(
+                f"Materialization job handle unavailable for {fg_name} v{fg_version}; "
+                "refusing unbounded wait_for_job=True fallback."
+            )
+        return mat_job
+
+    @classmethod
+    def _write_feature_group_with_recovery(
+        cls,
+        fg: Any,
+        df: pd.DataFrame,
+        fg_name: str,
+        fg_version: int,
+        primary_key: list[str],
+        event_time: str,
+        deadline: float | None = None,
+        budget_seconds: float = REMOTE_PER_FG_BUDGET_SECONDS,
+        active_wait_seconds: float = ACTIVE_JOB_WAIT_SECONDS,
+        retry_backoffs: tuple[float, ...] = RETRY_BACKOFF_SECONDS,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+    ) -> dict[str, Any]:
+        effective_deadline = (
+            min(deadline, clock_fn() + budget_seconds)
+            if deadline is not None
+            else clock_fn() + budget_seconds
+        )
+        cls._require_deadline_headroom(
+            effective_deadline, clock_fn, "initial upload", fg_name, fg_version
+        )
+        before_commits = cls._snapshot_commit_details(fg)
+
+        cls._wait_for_no_active_materialization(
+            fg,
+            deadline=effective_deadline,
+            max_wait_seconds=active_wait_seconds,
+            sleep_fn=sleep_fn,
+            clock_fn=clock_fn,
+        )
+
+        cls._require_deadline_headroom(
+            effective_deadline, clock_fn, "initial insert", fg_name, fg_version
+        )
+        materialization_retries = 0
+        fallback_used = False
+
+        insert_result = fg.insert(
+            df, write_options={"start_offline_materialization": False}
+        )
+        mat_job = cls._resolve_materialization_job(insert_result, fg, fg_name, fg_version)
+
+        try:
+            cls._require_deadline_headroom(
+                effective_deadline, clock_fn, "initial materialization", fg_name, fg_version
+            )
+            cls._run_materialization_with_deadline(
+                mat_job,
+                deadline=effective_deadline,
+                sleep_fn=sleep_fn,
+                clock_fn=clock_fn,
+            )
+        except Exception as exc:
+            if not _is_job_execution_exception(exc):
+                raise
+
+            last_exc: BaseException = exc
+            recovered = False
+            for attempt_idx, backoff_s in enumerate(retry_backoffs, start=1):
+                cls._require_deadline_headroom(
+                    effective_deadline,
+                    clock_fn,
+                    f"materialization retry {attempt_idx}/{len(retry_backoffs)}",
+                    fg_name,
+                    fg_version,
+                    required_seconds=backoff_s + MIN_EXECUTION_HEADROOM_SECONDS,
+                )
+
+                sleep_fn(backoff_s)
+                cls._wait_for_no_active_materialization(
+                    fg,
+                    deadline=effective_deadline,
+                    max_wait_seconds=active_wait_seconds,
+                    sleep_fn=sleep_fn,
+                    clock_fn=clock_fn,
+                )
+
+                cls._require_deadline_headroom(
+                    effective_deadline,
+                    clock_fn,
+                    f"materialization retry execution {attempt_idx}/{len(retry_backoffs)}",
+                    fg_name,
+                    fg_version,
+                )
+                materialization_retries = attempt_idx
+                try:
+                    cls._run_materialization_with_deadline(
+                        mat_job,
+                        deadline=effective_deadline,
+                        sleep_fn=sleep_fn,
+                        clock_fn=clock_fn,
+                    )
+                    recovered = True
+                    break
+                except Exception as retry_exc:
+                    if not _is_job_execution_exception(retry_exc):
+                        raise
+                    last_exc = retry_exc
+
+            if not recovered:
+                raise RuntimeError(
+                    f"Materialization failed for {fg_name} v{fg_version} after initial insert and "
+                    f"{len(retry_backoffs)} materialization retries: {last_exc}"
+                ) from last_exc
+
+        cls._require_deadline_headroom(
+            effective_deadline, clock_fn, "persistence verification", fg_name, fg_version, required_seconds=0.0
+        )
+        verified, verification = cls._verify_persisted_records(
+            feature_group=fg,
+            expected_df=df,
+            fg_name=fg_name,
+            primary_key=primary_key,
+            event_time=event_time,
+            before_commits=before_commits,
+        )
+
+        if not verified:
+            cls._require_deadline_headroom(
+                effective_deadline, clock_fn, "idempotent upsert fallback", fg_name, fg_version
+            )
+            cls._wait_for_no_active_materialization(
+                fg,
+                deadline=effective_deadline,
+                max_wait_seconds=active_wait_seconds,
+                sleep_fn=sleep_fn,
+                clock_fn=clock_fn,
+            )
+            cls._require_deadline_headroom(
+                effective_deadline, clock_fn, "idempotent fallback insert", fg_name, fg_version
+            )
+            fallback_used = True
+            fb_result = fg.insert(
+                df, write_options={"start_offline_materialization": False}
+            )
+            fb_job = cls._resolve_materialization_job(fb_result, fg, fg_name, fg_version)
+            cls._require_deadline_headroom(
+                effective_deadline, clock_fn, "idempotent fallback materialization", fg_name, fg_version
+            )
+            cls._run_materialization_with_deadline(
+                fb_job,
+                deadline=effective_deadline,
+                sleep_fn=sleep_fn,
+                clock_fn=clock_fn,
+            )
+
+            cls._require_deadline_headroom(
+                effective_deadline, clock_fn, "post-fallback verification", fg_name, fg_version, required_seconds=0.0
+            )
+            verified, verification = cls._verify_persisted_records(
+                feature_group=fg,
+                expected_df=df,
+                fg_name=fg_name,
+                primary_key=primary_key,
+                event_time=event_time,
+                before_commits=before_commits,
+            )
+            if not verified:
+                raise RuntimeError(
+                    f"Persistence verification failed for {fg_name} v{fg_version} after "
+                    f"idempotent upsert fallback: {verification}"
+                )
+
+        return {
+            "executed": True,
+            "feature_group": fg_name,
+            "version": fg_version,
+            "rows_inserted": len(df),
+            "materialization_retries": materialization_retries,
+            "fallback_upsert_used": fallback_used,
+            "verification": verification,
+        }
+
     def _maybe_write_remote_feature_group(
         self,
         fg_name: str,
@@ -413,6 +972,18 @@ class LedgerStore:
             }
 
         try:
+            # Initialize shared run-level remote budget once; never reset between writes
+            if self._remote_run_deadline is None:
+                self._remote_run_deadline = self._clock_fn() + self.remote_run_budget_seconds
+
+            self._require_deadline_headroom(
+                self._remote_run_deadline,
+                self._clock_fn,
+                "remote write setup",
+                fg_name,
+                fg_version,
+            )
+
             fs = self.feature_store
             if fs is None:
                 import hopsworks
@@ -432,13 +1003,18 @@ class LedgerStore:
                 online_enabled=False,
                 time_travel_format="HUDI",
             )
-            fg.insert(df, write_options={"wait_for_job": True})
-            return {
-                "executed": True,
-                "feature_group": fg_name,
-                "version": fg_version,
-                "rows_inserted": len(df),
-            }
+            return self._write_feature_group_with_recovery(
+                fg=fg,
+                df=df,
+                fg_name=fg_name,
+                fg_version=fg_version,
+                primary_key=primary_key,
+                event_time=event_time,
+                deadline=self._remote_run_deadline,
+                budget_seconds=self.remote_per_fg_budget_seconds,
+                sleep_fn=self._sleep_fn,
+                clock_fn=self._clock_fn,
+            )
         except Exception as exc:
             return {
                 "executed": False,
