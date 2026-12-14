@@ -119,44 +119,6 @@ def compute_fresh_weather_naive_baselines(
     return baselines
 
 
-def resolve_active_champion_contract(
-    root_dir: Path = PROJECT_ROOT,
-) -> dict[str, dict[str, Any]]:
-    """
-    Load the active pinned (model_name, version) contract from
-    multimetric_results/promotion_review.json and cross-check it against
-    ACTIVE_CHAMPION_CONTRACT (matching ForecastAgent._load_registry_models()).
-    """
-    contract = {k: dict(v) for k, v in ACTIVE_CHAMPION_CONTRACT.items()}
-    promo_path = root_dir / "multimetric_results" / "promotion_review.json"
-    if not promo_path.exists():
-        return contract
-
-    try:
-        promo_data = json.loads(promo_path.read_text(encoding="utf-8"))
-    except Exception:
-        return contract
-
-    for metric, cfg in contract.items():
-        entry = promo_data.get(metric, {})
-        if not isinstance(entry, dict):
-            continue
-        reg_model = entry.get("registry_model") or entry.get(
-            "registered_comparison_model"
-        )
-        reg_ver = entry.get("registry_version") or entry.get(
-            "registered_comparison_version"
-        )
-        if reg_model:
-            cfg["registry_model"] = str(reg_model)
-        if reg_ver is not None:
-            cfg["registry_version"] = int(reg_ver)
-        if entry.get("status"):
-            cfg["current_status"] = str(entry["status"])
-
-    return contract
-
-
 def fetch_incumbent_validation_score(
     metric: str,
     registry_model: str,
@@ -724,7 +686,7 @@ def evaluate_all_promotions(
     Evaluate all eight forecast metrics against their pinned Hopsworks Model Registry
     incumbent and 24-hour Naive Baseline using should_promote() from model_promotion.py.
     """
-    contract = resolve_active_champion_contract(root_dir=root_dir)
+    contract = ACTIVE_CHAMPION_CONTRACT
     fresh_data = load_fresh_candidates_and_baselines(
         root_dir=root_dir,
         run_start_epoch=run_start_epoch,

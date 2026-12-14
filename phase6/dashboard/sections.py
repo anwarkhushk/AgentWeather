@@ -211,8 +211,9 @@ def render_overview(
         rain_pct = float(rain_val) * 100.0 if rain_val is not None else None
         rain_meta = rain_e.get("metadata") or {}
         thr_monsoon = float(rain_meta.get("monsoon_validated_threshold", 0.15))
+        serving_threshold = float(rain_meta.get("registered_incumbent_threshold", 0.05))
         rain_pill_txt = (
-            "Above 15% watch" if (rain_val is not None and float(rain_val) >= thr_monsoon) else "Low likelihood"
+            f"Above {thr_monsoon:.0%} watch" if (rain_val is not None and float(rain_val) >= thr_monsoon) else "Low likelihood"
         )
         rain_pill_tone = "warn" if (rain_val is not None and float(rain_val) >= thr_monsoon) else "ok"
 
@@ -221,7 +222,7 @@ def render_overview(
                 "label": "Temperature (+24h)",
                 "value": format_numeric(temp_val, 1),
                 "unit": "°C",
-                "badge_text": "SARIMAX v2",
+                "badge_text": f"SARIMAX v{temp_e.get('model_version', '?')}",
                 "badge_tone": "info",
                 "subtitle": temp_delta,
                 "model": f"{temp_e.get('model_name', 'N/A')} · {temp_e.get('selection_status', '')}",
@@ -241,7 +242,7 @@ def render_overview(
                 "unit": "%",
                 "badge_text": rain_pill_txt,
                 "badge_tone": rain_pill_tone,
-                "subtitle": f"Thresholds: {thr_monsoon * 100:.0f}% monsoon · 5% incumbent",
+                "subtitle": f"Thresholds · {thr_monsoon:.0%} monsoon · {serving_threshold:.0%} serving",
                 "model": f"{rain_e.get('model_name', 'N/A')} v{rain_e.get('model_version', '?')}",
             },
         ]
@@ -467,13 +468,12 @@ def render_forecast_analytics(
     sel_info = selection.get(selected_metric) or {}
     prom_info = promotion.get(selected_metric) or {}
 
-    model_name = sel_info.get("model") or (fc_entry.get("model_name") if fc_entry else "Unavailable")
-    status_str = prom_info.get("status") or (fc_entry.get("selection_status") if fc_entry else "Unavailable")
-    reg_str = (
-        f"{prom_info.get('registry_model')} v{prom_info.get('registry_version')}"
-        if prom_info.get("registry_model")
-        else f"Baseline (comp: {prom_info.get('registered_comparison_model', 'None')})"
-    )
+    entry = fc_entry or {}
+    model_name = entry.get("model_name") or sel_info.get("model") or "Unavailable"
+    version = entry.get("model_version")
+    status_str = entry.get("selection_status") or prom_info.get("status") or "Unavailable"
+    if version and version != "baseline":
+        model_name = f"{model_name} v{version}"
 
     if fc_entry and fc_entry.get("forecast_value") is not None:
         if selected_metric == "Rain probability":
@@ -486,10 +486,10 @@ def render_forecast_analytics(
     else:
         fc_disp = "Unavailable"
 
-    val_rmse = sel_info.get("validation_RMSE")
+    val_rmse = (entry.get("metadata") or {}).get("promoted_validation_rmse", sel_info.get("validation_RMSE"))
 
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Selected model", str(model_name), help=f"Registry: {reg_str}")
+    c1.metric("Serving model", str(model_name))
     c2.metric("Selection status", str(status_str))
     c3.metric("Validation RMSE", format_numeric(val_rmse, 4))
     c4.metric("Latest 24h forecast", fc_disp)
@@ -516,9 +516,8 @@ def render_forecast_analytics(
         st.markdown(
             notice_html(
                 "Rain probability vs. precipitation amount",
-                "Rain probability predicts the probability of measurable rain (>0.1 mm) 24h ahead using `rain_probability_rf v1` "
-                "(beats Naive on validation PR-AUC 0.2083 vs 0.1304 and RMSE 0.2148 vs 0.2718; monsoon threshold 0.15 vs incumbent 0.05; "
-                "Naive binary F1 is 0.3057 vs RF 0.3002). Rainfall amount (mm) is tracked separately under Precipitation.",
+                "This model estimates the chance of measurable rain (>0.1 mm) 24 hours ahead. "
+                "See Precipitation for the forecast amount in millimetres.",
                 tone="info",
             ),
             unsafe_allow_html=True,
@@ -597,7 +596,7 @@ def render_forecast_analytics(
         sub_val = val_df[val_df["Metric"] == selected_metric]
         if not sub_val.empty:
             st.markdown(
-                section_head_html(f"Validation model comparison — {selected_metric}", "Lower RMSE & MAE and higher R² indicate stronger validation performance"),
+                section_head_html(f"Phase 3 model comparison — {selected_metric}", "Archived validation results"),
                 unsafe_allow_html=True,
             )
             st.dataframe(sub_val.sort_values("RMSE"), width="stretch", hide_index=True)
@@ -1463,6 +1462,13 @@ def render_drift_monitoring(ops_bundle: dict[str, Any]) -> None:
 
     latest_data = latest_df[latest_df["drift_type"] == "data_drift"].copy()
     latest_model = latest_df[latest_df["drift_type"] == "model_drift"].copy()
+    if any(
+        record.get("run_id") == latest_run_id
+        and (record.get("details") or {}).get("forecast_history_source") == "hopsworks:forecast_ledger_v1"
+        for record in drift_records
+    ):
+        st.caption("Forecast history used for model drift: Hopsworks forecast_ledger v1.")
+
 
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Triggered drift events", f"{triggered_count}", help="Entries with drift_detected == True across all logged runs")
