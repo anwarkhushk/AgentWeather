@@ -1412,7 +1412,6 @@ def render_agent_activity(ops_bundle: dict[str, Any]) -> None:
 
 
 def render_drift_monitoring(ops_bundle: dict[str, Any]) -> None:
-    state = ops_bundle.get("shared_state") or {}
     drift_records = ops_bundle.get("drift_log") or []
     drift_df = flatten_drift_records(drift_records)
 
@@ -1473,8 +1472,10 @@ def render_drift_monitoring(ops_bundle: dict[str, Any]) -> None:
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Triggered drift events", f"{triggered_count}", help="Entries with drift_detected == True across all logged runs")
     c2.metric("Recorded checks", f"{len(drift_df):,}", help=f"Across {len(unique_runs)} logged pipeline run(s)")
-    c3.metric("Latest run drift_detected", "Unavailable" if state.get("drift_detected") is None else str(state.get("drift_detected")))
-    c4.metric("Shared state retrain_triggered", "Unavailable" if state.get("retrain_triggered") is None else str(state.get("retrain_triggered")))
+    latest_drift = bool(latest_df["drift_detected"].any())
+    training_requested = bool(latest_df["action_taken"].eq("alert_team_and_schedule_extra_training_run").any())
+    c3.metric("Latest run detected drift", "Yes" if latest_drift else "No")
+    c4.metric("Retraining request logged", "Yes" if training_requested else "No")
 
     st.markdown(
         notice_html(
@@ -1514,15 +1515,6 @@ def render_drift_monitoring(ops_bundle: dict[str, Any]) -> None:
                 ]
             ].sort_values("ks_statistic", ascending=False)
             st.dataframe(dd_display, width="stretch", hide_index=True)
-
-            if "wind_speed_10m" in latest_data["metric"].values:
-                ws_row = latest_data[latest_data["metric"] == "wind_speed_10m"].iloc[0]
-                if pd.notna(ws_row["live_mean"]) and float(ws_row["live_mean"]) < 7.0:
-                    st.caption(
-                        f"Diagnostic note: This pre-fix recorded run shows `wind_speed_10m` KS={ws_row['ks_statistic']:.4f} "
-                        f"(live mean {ws_row['live_mean']:.2f} vs. reference {ws_row['reference_mean']:.2f}) from before "
-                        "the Phase 4 m/s → km/h feature-adapter unit fix. Subsequent runs compare both distributions in km/h."
-                    )
 
     with t_model:
         if latest_model.empty:
