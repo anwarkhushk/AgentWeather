@@ -4,6 +4,7 @@ import re
 from typing import Any
 import pandas as pd
 
+from materialization import insert_and_materialize
 from phase4.config import (
     AGENT_CALL_LOG_FG_NAME,
     AGENT_CALL_LOG_FG_VERSION,
@@ -432,7 +433,7 @@ class LedgerStore:
                 online_enabled=False,
                 time_travel_format="HUDI",
             )
-            fg.insert(df, write_options={"wait_for_job": True})
+            insert_and_materialize(fg, df)
             return {
                 "executed": True,
                 "feature_group": fg_name,

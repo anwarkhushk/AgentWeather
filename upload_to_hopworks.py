@@ -4,6 +4,8 @@ import pandas as pd
 import hopsworks
 from dotenv import load_dotenv
 
+from materialization import insert_and_materialize
+
 
 def prepare_raw_weather_payload(weather_df: pd.DataFrame) -> pd.DataFrame:
     """
@@ -72,10 +74,7 @@ def main() -> None:
 
         print(f"Uploading {len(df)} records...")
 
-        feature_group.insert(
-            df,
-            write_options={"wait_for_job": True}
-        )
+        insert_and_materialize(feature_group, df)
 
         print(f"Successfully uploaded: {name} v{version}")
 
