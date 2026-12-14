@@ -745,7 +745,7 @@ Two workflows, with the first able to call the second:
 
 | Workflow | File | Triggers | Runner / Timeout |
 |---|---|---|---|
-| **Hourly Feature Ingestion & Agentic Pipeline** | `.github/workflows/hourly_ingestion.yml` | `schedule: cron "5 * * * *"`; `workflow_dispatch` with a `run_type` choice (`auto` / `hourly` / `daily`) | `ubuntu-latest`, 45 min |
+| **Hourly Feature Ingestion & Agentic Pipeline** | `.github/workflows/hourly_ingestion.yml` | `schedule: hourly at minute 5, with a separate 02:05 UTC report trigger`; `workflow_dispatch` with a `run_type` choice (`auto` / `hourly` / `daily`) | `ubuntu-latest`, 45 min |
 | **Daily & Drift-Triggered Model Training Pipeline** | `.github/workflows/daily_training.yml` | `schedule: cron "30 2 * * *"`; `workflow_call`; `workflow_dispatch` | `ubuntu-latest`, 90 min |
 
 Both use Python 3.10 with `pip` caching keyed on `requirements-ci.txt`, and both set `concurrency` groups (`agentweather-hourly-ingestion`, `agentweather-daily-training`) with `cancel-in-progress: false` — so overlapping scheduled runs queue rather than cancel each other, which matters because both write to the Feature Store.
@@ -764,11 +764,10 @@ Steps, in order:
 8. `fetch_uv.py` with **3 attempts and 15 s / 30 s backoff**, aborting rather than fabricating UV data.
 9. `merge_data.py`, then assert `≥ 24` rows (the minimum for 24-step sequence inference) and verify all 12 required columns.
 10. `upload_to_hopworks.py` — raw and engineered Feature Group upload.
-11. **Refresh the drift reference** from the Feature Store into `multi_metric_training_data.csv`.
-12. `run_phase4_agents.py --run-type <resolved> --use-remote-hopsworks --enable-remote-writes`.
-13. **Extract `retrain_triggered`** from `shared_state.json` into a job output.
+11. Run the Phase 4 agents with remote feature reads and ledger writes. Data drift compares live features with the versioned Phase 3 training split in `multi_metric_training_data.csv`, which was verified against all 20,865 training rows from `historical_multimetric_features` v1. Refresh the snapshot when the training reference changes.
+12. **Extract `retrain_triggered`** from `shared_state.json` into a job output.
 
-**Run-type resolution** is computed inline: an explicit `workflow_dispatch` input of `hourly`/`daily` wins; otherwise the run is `daily` when the current UTC hour is `2` and `hourly` for every other hour. So exactly one run per day produces an LLM bulletin unconditionally.
+The 02:05 UTC schedule requests the daily weather report even if GitHub starts the job late. The remaining hourly triggers request hourly mode. A manual dispatch can select either mode explicitly.
 
 ### 7.3 Daily Training Workflow
 

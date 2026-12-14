@@ -266,15 +266,8 @@ jobs:
         run: |
           python upload_to_hopworks.py
 
-      - name: Refresh drift reference data from Hopsworks Feature Store
-        run: |
-          python -c '
-          from feature_store_data import load_multimetric_training_data
-          train_df, _ = load_multimetric_training_data()
-          train_df.to_csv("multi_metric_training_data.csv", index=False)
-          print(f"Refreshed multi_metric_training_data.csv from Hopsworks Feature Store ({len(train_df)} rows).")
-          '
-
+      # DriftAgent reads the versioned Phase 3 training split from the checkout.
+      # Daily and drift-triggered training still read the Feature Store directly.
       - name: Run Phase 4 LangGraph Multi-Agent Pipeline (run_phase4_agents.py)
         env:
           INPUT_RUN_TYPE: ${{ github.event.inputs.run_type }}
