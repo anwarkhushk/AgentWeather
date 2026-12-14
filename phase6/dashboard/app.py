@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 import streamlit as st
@@ -160,6 +161,13 @@ NAV_KEYS = [k for k, _ in NAV_ITEMS]
 NAV_LABEL_MAP = dict(NAV_ITEMS)
 
 
+@st.fragment(run_every=120)
+def _refresh_active_dashboard(render_started_at: float) -> None:
+    # The first fragment invocation is part of the full render.
+    if monotonic() - render_started_at >= 120:
+        st.rerun()
+
+
 def main() -> None:
     ops_bundle = cached_phase4_ops()
     _, ops_meta = extract_latest_forecasts(ops_bundle)
@@ -289,4 +297,6 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    render_started_at = monotonic()
     main()
+    _refresh_active_dashboard(render_started_at)
