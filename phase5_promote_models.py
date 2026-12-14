@@ -1,5 +1,6 @@
 import argparse
 from datetime import datetime, timezone
+from filecmp import cmp
 import json
 from pathlib import Path
 import shutil
@@ -11,6 +12,7 @@ import pandas as pd
 from sklearn.metrics import mean_squared_error
 
 from model_promotion import should_promote
+from model_registry_champions import ACTIVE_CHAMPION_CONTRACT, APPROVAL_TAG, resolve_registry_champion
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 IMPROVEMENT_EPSILON = 1e-6
@@ -40,92 +42,6 @@ WEATHER_SARIMAX_FEATURES = [
     "month_sin",
     "month_cos",
 ]
-
-# Authoritative Phase 4 ForecastAgent pinned champion / comparison contract.
-# Matches ForecastAgent._load_registry_models() and multimetric_results/promotion_review.json.
-ACTIVE_CHAMPION_CONTRACT: dict[str, dict[str, Any]] = {
-    "AQI": {
-        "registry_model": "aqi_lstm",
-        "registry_version": 1,
-        "compatible_family": "LSTM",
-        "framework": "tensorflow",
-        "current_status": "EXISTING_CHAMPION",
-        "evaluation_metric": "RMSE",
-        "direction": "lower",
-        "target_column": "target_aqi_24h",
-    },
-    "Temperature": {
-        "registry_model": "temperature_sarimax",
-        "registry_version": 2,
-        "compatible_family": "SARIMAX",
-        "framework": "python",
-        "current_status": "EXISTING_CHAMPION",
-        "evaluation_metric": "RMSE",
-        "direction": "lower",
-        "target_column": "target_temperature_24h",
-    },
-    "Humidity": {
-        "registry_model": "humidity_sarimax",
-        "registry_version": 1,
-        "compatible_family": "SARIMAX",
-        "framework": "python",
-        "current_status": "EXISTING_CHAMPION",
-        "evaluation_metric": "RMSE",
-        "direction": "lower",
-        "target_column": "target_humidity_24h",
-    },
-    "Precipitation": {
-        "registry_model": "precipitation_sarimax",
-        "registry_version": 1,
-        "compatible_family": "SARIMAX",
-        "framework": "python",
-        "current_status": "RETAIN_BASELINE",
-        "evaluation_metric": "RMSE",
-        "direction": "lower",
-        "target_column": "target_precipitation_24h",
-    },
-    "UV": {
-        "registry_model": "uv_sarimax",
-        "registry_version": 1,
-        "compatible_family": "SARIMAX",
-        "framework": "python",
-        "current_status": "RETAIN_BASELINE",
-        "evaluation_metric": "RMSE",
-        "direction": "lower",
-        "target_column": "target_uv_24h",
-    },
-    "Wind speed": {
-        "registry_model": "wind_speed_sarimax",
-        "registry_version": 1,
-        "compatible_family": "SARIMAX",
-        "framework": "python",
-        "current_status": "RETAIN_BASELINE",
-        "evaluation_metric": "RMSE",
-        "direction": "lower",
-        "target_column": "target_wind_speed_24h",
-    },
-    "Wind direction": {
-        "registry_model": "weather_multimetric_lstm",
-        "registry_version": 1,
-        "compatible_family": "LSTM",
-        "framework": "tensorflow",
-        "current_status": "EXISTING_CHAMPION",
-        "evaluation_metric": "vector_RMSE",
-        "direction": "lower",
-        "target_column": "target_wind_direction_sin_cos_24h",
-    },
-    "Rain probability": {
-        "registry_model": "rain_probability_rf",
-        "registry_version": 1,
-        "compatible_family": "Random Forest",
-        "framework": "sklearn",
-        "current_status": "EXISTING_CHAMPION",
-        "evaluation_metric": "F1",
-        "direction": "higher",
-        "target_column": "target_rain_probability_24h",
-    },
-}
-
 
 def compute_vector_rmse(sin_rmse: float, cos_rmse: float) -> float:
     """
@@ -351,39 +267,17 @@ def fetch_incumbent_validation_score(
         # then retrieve the same-protocol monsoon validation F1 score for that incumbent threshold.
         meta = _load_downloaded_metadata()
         reg_threshold = meta.get("probability_threshold")
-        if reg_threshold is None and "F1" in training_metrics:
-            try:
-                f1_direct = float(training_metrics["F1"])
-                if np.isfinite(f1_direct):
-                    return (
-                        f1_direct,
-                        f"hopsworks_model_registry:{registry_model}_v{registry_version}",
-                    )
-            except (TypeError, ValueError):
-                pass
-
-        if reg_threshold is None:
-            return (
-                None,
-                f"Could not verify probability_threshold from {registry_model} v{registry_version} metadata.json.",
-            )
-
-        if isinstance(rain_candidate_data, dict):
-            same_proto = rain_candidate_data.get("same_protocol_comparison", {})
-            thresh_key = f"incumbent_threshold_{float(reg_threshold):.2f}"
-            inc_entry = same_proto.get(thresh_key) or rain_candidate_data.get(
-                "incumbent_validation_metrics"
-            )
-            if isinstance(inc_entry, dict) and inc_entry.get("f1") is not None:
-                try:
-                    f1_val = float(inc_entry["f1"])
-                    if np.isfinite(f1_val):
-                        return (
-                            f1_val,
-                            f"hopsworks_model_registry:{registry_model}_v{registry_version}@threshold={reg_threshold}",
-                        )
-                except (TypeError, ValueError):
-                    pass
+        rain_data = rain_candidate_data or {}
+        incumbent = rain_data.get("incumbent_validation_metrics") or {}
+        if (
+            reg_threshold is not None
+            and rain_data.get("incumbent_registry_version") == registry_version
+            and incumbent.get("threshold") == float(reg_threshold)
+            and incumbent.get("f1") is not None
+        ):
+            score = float(incumbent["f1"])
+            if np.isfinite(score):
+                return score, f"hopsworks_model_registry:{registry_model}_v{registry_version}@threshold={reg_threshold}"
 
         return (
             None,
@@ -676,8 +570,7 @@ def _register_approved_candidate_version(
     contract_cfg: dict[str, Any],
     cand_info: dict[str, Any],
     model_registry: Any,
-    dataset_api: Any = None,
-) -> int:
+) -> tuple[Any, float]:
     """
     Package and register a strictly approved same-family candidate as a new version
     in Hopsworks Model Registry without deleting or overwriting existing versions.
@@ -808,18 +701,20 @@ def _register_approved_candidate_version(
             await_registration=480,
             keep_original_files=True,
         )
-        if dataset_api is not None and hasattr(registered, "model_files_path"):
-            if not dataset_api.path_exists(registered.model_files_path):
-                raise RuntimeError(
-                    f"Remote artifacts verification failed for {reg_name}: {registered.model_files_path}"
-                )
-        return int(getattr(registered, "version", 0))
+        downloaded = Path(registered.download(local_path=str(Path(tmp_dir) / "verified")))
+        for source_file in stage_dir.iterdir():
+            remote_file = downloaded / source_file.name
+            if not remote_file.is_file() or not cmp(source_file, remote_file, shallow=False):
+                raise RuntimeError(f"Registry artifact verification failed for {reg_name}: {source_file.name}")
+        rmse = cand_info["candidate_score"]
+        if metric == "Rain probability":
+            rmse = metrics_payload["RMSE"]
+        return registered, float(rmse)
 
 
 def evaluate_all_promotions(
     root_dir: Path = PROJECT_ROOT,
     model_registry: Any = None,
-    dataset_api: Any = None,
     run_start_epoch: float | None = None,
     apply_registry_writes: bool = False,
     multimetric_train_df: pd.DataFrame | None = None,
@@ -844,9 +739,9 @@ def evaluate_all_promotions(
             load_dotenv(root_dir / ".env")
             project = hopsworks.login(engine="python")
             model_registry = project.get_model_registry()
-            if dataset_api is None:
-                dataset_api = project.get_dataset_api()
         except Exception:
+            if apply_registry_writes:
+                raise
             model_registry = None
 
     decisions: dict[str, dict[str, Any]] = {}
@@ -855,6 +750,9 @@ def evaluate_all_promotions(
     for metric, cfg in contract.items():
         reg_model = cfg["registry_model"]
         reg_version = int(cfg["registry_version"])
+        active_approval = None
+        if model_registry is not None:
+            reg_version, active_approval = resolve_registry_champion(model_registry, metric, cfg)
         compatible_family = cfg["compatible_family"]
         eval_metric = cfg["evaluation_metric"]
         direction = cfg["direction"]
@@ -892,6 +790,10 @@ def evaluate_all_promotions(
             model_registry=model_registry,
             rain_candidate_data=cand_info.get("rain_data"),
         )
+
+        if active_approval and metric != "Rain probability":
+            inc_score = active_approval["candidate"]
+            inc_source = f"approved_registry_version:{reg_model}_v{reg_version}"
 
         if inc_score is None:
             promoted, reason = should_promote(
@@ -940,13 +842,7 @@ def evaluate_all_promotions(
         new_version: int | None = None
 
         if not promoted:
-            if direction == "lower" and cand_score >= naive_score:
-                decision_code = "RETAIN_BASELINE"
-            elif (
-                cfg["current_status"] == "RETAIN_BASELINE"
-                and direction == "lower"
-                and inc_score >= naive_score
-            ):
+            if cfg["current_status"] == "RETAIN_BASELINE" and not active_approval:
                 decision_code = "RETAIN_BASELINE"
             else:
                 decision_code = "RETAIN_EXISTING_CHAMPION"
@@ -960,13 +856,32 @@ def evaluate_all_promotions(
         else:
             decision_code = "PROMOTE_NEW_VERSION"
             if apply_registry_writes:
-                new_version = _register_approved_candidate_version(
+                registered, validation_rmse = _register_approved_candidate_version(
                     metric=metric,
                     contract_cfg=cfg,
                     cand_info=cand_info,
                     model_registry=model_registry,
-                    dataset_api=dataset_api,
                 )
+                new_version = int(registered.version)
+                approval = {
+                    "metric": metric,
+                    "model_name": reg_model,
+                    "version": new_version,
+                    "incumbent_version": reg_version,
+                    "evaluation_metric": eval_metric,
+                    "direction": direction,
+                    "candidate": cand_score,
+                    "incumbent": inc_score,
+                    "baseline": naive_score,
+                    "validation_rmse": validation_rmse,
+                }
+                if metric == "Rain probability":
+                    approval["probability_threshold"] = float(cand_info["rain_data"]["threshold"])
+                if new_version <= reg_version or not np.isfinite(validation_rmse) or validation_rmse <= 0:
+                    raise RuntimeError(f"Invalid registry version or validation RMSE for {reg_model}")
+                registered.add_tag(APPROVAL_TAG, approval)
+                if registered.get_tags().get(APPROVAL_TAG) != approval:
+                    raise RuntimeError(f"Could not verify serving approval for {reg_model} v{new_version}")
                 write_executed = True
                 any_registry_write = True
 
@@ -1061,10 +976,18 @@ def main() -> None:
             )
         run_start = float(epoch_file.read_text(encoding="utf-8").strip())
 
+    multimetric_train_df = None
+    if args.apply_registry_writes:
+        if run_start is None:
+            parser.error("--apply-registry-writes requires a training start timestamp")
+        from feature_store_data import load_multimetric_training_data
+
+        multimetric_train_df, _ = load_multimetric_training_data()
     report = evaluate_all_promotions(
         root_dir=PROJECT_ROOT,
         run_start_epoch=run_start,
         apply_registry_writes=bool(args.apply_registry_writes),
+        multimetric_train_df=multimetric_train_df,
         output_report_path=Path(args.output_report),
     )
 

@@ -712,7 +712,7 @@ On drift it logs the event, emits a team notification, and **requests** an extra
 
 Each ledger entry carries `run_id`, `metric`, `forecast_value`, `unit`, `feature_timestamp`, `target_timestamp`, `forecast_horizon_hours`, `model_name`, `model_version`, `model_family`, `promotion_candidate`, `selection_status` and a `metadata` block (validation score, current observed value, comparison-model prediction, thresholds, compass direction, raw sin/cos). This is what makes every served number auditable after the fact.
 
-**State restoration.** Because CI runners are stateless, `load_previous_shared_state()` walks a three-step fallback chain: `shared_state.json` → local `forecast_ledger.jsonl` reconstruction → remote Hopsworks `forecast_ledger` v1 reconstruction (tested by test 11).
+**State restoration.** Live GitHub Actions runs read prior forecasts from Hopsworks `forecast_ledger` v1. The Drift Agent matches matured forecasts for the currently serving model to verified observations. It keeps the newest forecast per target hour and uses the active model's validation RMSE. Offline runs use the local snapshot.
 
 ### 6.7 Remote Versus Local Storage Behaviour
 
@@ -765,7 +765,7 @@ Steps, in order:
 9. `merge_data.py`, then assert `≥ 24` rows (the minimum for 24-step sequence inference) and verify all 12 required columns.
 10. `upload_to_hopworks.py` — raw and engineered Feature Group upload.
 11. Run the Phase 4 agents with remote feature reads and ledger writes. Data drift compares live features with the versioned Phase 3 training split in `multi_metric_training_data.csv`, which was verified against all 20,865 training rows from `historical_multimetric_features` v1. Refresh the snapshot when the training reference changes.
-12. **Extract `retrain_triggered`** from `shared_state.json` into a job output.
+12. **Extract `retrain_triggered`** from `shared_state.json`. A detected threshold breach starts the training workflow and opens an assigned GitHub issue linked to the run. The assignee defaults to the repository owner. Set the repository variable `DRIFT_ALERT_ASSIGNEES` to a comma-separated list of assignable GitHub users to change routing.
 
 The 02:05 UTC schedule requests the daily weather report even if GitHub starts the job late. The remaining hourly triggers request hourly mode. A manual dispatch can select either mode explicitly.
 
@@ -777,7 +777,7 @@ The 02:05 UTC schedule requests the daily weather report even if GitHub starts t
 4. **Record the training-run start epoch** to `.phase5_training_start_epoch` — later used as a freshness gate so the promotion evaluator cannot grade stale artifacts.
 5. **Train & evaluate AQI models from the Feature Store:** `baseline_model.py`, `random_forest_model.py`, `sarimax_model.py`, `lstm_model.py`, `compare_validations.py`, `final_test_evaluation.py`.
 6. **Train & evaluate multi-metric models:** `train_multimetric_rf.py`, `train_weather_sarimax.py`, `train_multimetric_lstm.py`, `evaluate_rain_classifier_candidate.py`.
-7. **Select winners and run the promotion gate in decision-only mode:** `model_promotion.py`, `select_best_models.py`, `promotion_review.py`, `phase5_promote_models.py --run-start-epoch-file .phase5_training_start_epoch`.
+7. **Run the validation gate and publish qualifying models:** `phase5_promote_models.py --run-start-epoch-file .phase5_training_start_epoch --apply-registry-writes`. A compatible candidate must beat both the serving incumbent and the naive baseline. The workflow downloads and verifies the registered artifacts before adding the approval tag that allows the Forecast Agent to serve the new version.
 8. **Upload artifacts** — 12 validation/promotion reports via `actions/upload-artifact@v4` with `if-no-files-found: error`.
 
 Training reads from the Feature Store, not from committed CSVs: every training script calls `load_aqi_training_data()` / `load_multimetric_training_data()` in `feature_store_data.py`, which fetches `historical_aqi_features` v1 / `historical_multimetric_features` v1, validates the canonical column list, checks for duplicate and non-monotonic timestamps, asserts the expected row counts (`26,112` total → `20,865` train / `24` purged / `5,223` test) and returns the chronological split. A schema or row-count regression therefore fails the pipeline rather than silently retraining on wrong data.

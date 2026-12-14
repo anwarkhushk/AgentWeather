@@ -119,9 +119,13 @@ def run_agentweather_pipeline(
 
     store = ledger_store or LedgerStore()
     use_remote = bool(getattr(forecast_agent, "use_remote_hopsworks", False))
-    prev_state = store.load_previous_shared_state(
-        use_remote_hopsworks=use_remote
-    )
+    history = store.read_forecast_ledger(use_remote_hopsworks=True) if use_remote else []
+    history_source = "hopsworks:forecast_ledger_v1" if use_remote else "local_forecast_ledger_jsonl"
+    if use_remote:
+        prev_state = store.reconstruct_shared_state_from_ledger_records(history, source=history_source)
+    else:
+        prev_state = store.load_previous_shared_state()
+    print(f"Forecast history source: {history_source}" + (f" ({len(history)} rows)" if use_remote else ""))
 
     effective_run_id = run_id or f"run_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:8]}"
 
@@ -151,7 +155,8 @@ def run_agentweather_pipeline(
         "retrain_triggered": False,
         "retrain_action_details": {},
         "team_notifications": [],
-        "forecast_ledger_entries": [],
+        "forecast_ledger_entries": history,
+        "forecast_history_source": history_source,
         "agent_call_logs": [],
         "drift_logs": [],
         "node_statuses": {},

@@ -185,7 +185,7 @@ class LedgerStore:
             "state_source": source,
         }
 
-    def _read_remote_forecast_ledger(self) -> list[ForecastEntry]:
+    def _read_remote_forecast_ledger(self, *, required: bool = False) -> list[ForecastEntry]:
         """
         Read existing records from the remote Hopsworks `forecast_ledger` v1
         Feature Group in strictly read-only mode.
@@ -204,6 +204,8 @@ class LedgerStore:
                 version=FORECAST_LEDGER_FG_VERSION,
             )
             if fg is None:
+                if required:
+                    raise RuntimeError("Hopsworks forecast_ledger v1 is missing.")
                 return []
             df = fg.read()
             if df is None or len(df) == 0:
@@ -211,6 +213,8 @@ class LedgerStore:
             raw_records = df.to_dict(orient="records")
             return [self._normalize_ledger_record(r) for r in raw_records]
         except Exception:
+            if required:
+                raise
             return []
 
     def load_previous_shared_state(
@@ -268,6 +272,7 @@ class LedgerStore:
             "weather_report_source": state.get("weather_report_source", ""),
             "drift_detected": state.get("drift_detected", False),
             "retrain_triggered": state.get("retrain_triggered", False),
+            "team_notifications": state.get("team_notifications", []),
             "node_statuses": state.get("node_statuses", {}),
         }
         with open(self.shared_state_path, "w", encoding="utf-8") as f:
@@ -277,10 +282,12 @@ class LedgerStore:
         self,
         use_remote_hopsworks: bool = False,
     ) -> list[ForecastEntry]:
+        if use_remote_hopsworks:
+            return self._read_remote_forecast_ledger(required=True)
         local_records = self._read_jsonl(self.forecast_ledger_path)
         if local_records:
             return local_records
-        if use_remote_hopsworks or self.feature_store is not None:
+        if self.feature_store is not None:
             return self._read_remote_forecast_ledger()
         return []
 

@@ -1,10 +1,12 @@
 import json
 import joblib
+import hopsworks
 import numpy as np
 import pandas as pd
 
 from pathlib import Path
 from feature_store_data import load_multimetric_training_data
+from model_registry_champions import ACTIVE_CHAMPION_CONTRACT, resolve_registry_champion
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import (
     precision_score, recall_score, f1_score,
@@ -146,30 +148,28 @@ validation_metrics = compute_rain_metrics(
 print("\nMONSOON VALIDATION:")
 print(json.dumps(validation_metrics, indent=2))
 
-# Load existing candidate or registered model if available to avoid overwriting model artifacts
-candidate_model_path = Path("multimetric_models/rain_classifier_rf_monsoon_candidate.pkl")
-if candidate_model_path.exists():
-    final_model = joblib.load(candidate_model_path)
-else:
-    final_model = RandomForestClassifier(
-        n_estimators=150,
-        max_depth=18,
-        min_samples_leaf=2,
-        class_weight="balanced_subsample",
-        random_state=42,
-        n_jobs=-1
-    )
-    final_model.fit(X, y)
-
-test_prob = final_model.predict_proba(X_test)[:, 1]
-test_pred = (test_prob >= best_threshold).astype(int)
-incumbent_test_pred = (test_prob >= 0.05).astype(int)
-
-test_metrics = compute_rain_metrics(
-    y_test, test_prob, test_pred, threshold_val=best_threshold
+# Evaluate the actual serving model using this exact validation period and its serving threshold.
+rain_contract = ACTIVE_CHAMPION_CONTRACT["Rain probability"]
+registry = hopsworks.login(engine="python").get_model_registry()
+incumbent_version, _ = resolve_registry_champion(registry, "Rain probability", rain_contract)
+incumbent_dir = Path(registry.get_model(rain_contract["registry_model"], incumbent_version).download())
+incumbent_meta = json.loads((incumbent_dir / "metadata.json").read_text())
+incumbent_threshold = float(incumbent_meta["probability_threshold"])
+incumbent_model = joblib.load(incumbent_dir / "rain_classifier_rf.pkl")
+incumbent_features = list(incumbent_model.feature_names_in_)
+incumbent_val_prob = incumbent_model.predict_proba(X_val[incumbent_features])[:, 1]
+incumbent_validation_metrics = compute_rain_metrics(
+    y_val, incumbent_val_prob, incumbent_val_prob >= incumbent_threshold, incumbent_threshold
 )
+
+# Keep the assessed candidate fitted only on pre-validation observations.
+candidate_model_path = Path("multimetric_models/rain_classifier_rf_monsoon_candidate.pkl")
+test_prob = classifier.predict_proba(X_test)[:, 1]
+test_pred = (test_prob >= best_threshold).astype(int)
+test_metrics = compute_rain_metrics(y_test, test_prob, test_pred, best_threshold)
+incumbent_test_prob = incumbent_model.predict_proba(X_test[incumbent_features])[:, 1]
 incumbent_test_metrics = compute_rain_metrics(
-    y_test, test_prob, incumbent_test_pred, threshold_val=0.05
+    y_test, incumbent_test_prob, incumbent_test_prob >= incumbent_threshold, incumbent_threshold
 )
 naive_test_metrics = compute_rain_metrics(
     y_test, naive_test_pred.astype(float), naive_test_pred
@@ -181,26 +181,25 @@ print(json.dumps(test_metrics, indent=2))
 Path("multimetric_models").mkdir(exist_ok=True)
 Path("multimetric_results").mkdir(exist_ok=True)
 
-if not candidate_model_path.exists():
-    joblib.dump(final_model, candidate_model_path)
+joblib.dump(classifier, candidate_model_path)
 
 from model_promotion import should_promote
 
 promote_f1, reason_f1 = should_promote(
     candidate=validation_metrics["f1"],
-    incumbent=threshold_comparison["0.05"]["f1"],
+    incumbent=incumbent_validation_metrics["f1"],
     baseline=naive_validation_metrics["f1"],
     direction="higher"
 )
 promote_pr_auc, reason_pr_auc = should_promote(
     candidate=validation_metrics["pr_auc"],
-    incumbent=threshold_comparison["0.05"]["pr_auc"],
+    incumbent=incumbent_validation_metrics["pr_auc"],
     baseline=naive_validation_metrics["pr_auc"],
     direction="higher"
 )
 promote_rmse, reason_rmse = should_promote(
     candidate=validation_metrics["rmse"],
-    incumbent=threshold_comparison["0.05"]["rmse"],
+    incumbent=incumbent_validation_metrics["rmse"],
     baseline=naive_validation_metrics["rmse"],
     direction="lower"
 )
@@ -227,14 +226,7 @@ same_protocol_comparison = {
             "should_promote": promote_rmse,
             "reason": reason_rmse
         },
-        "note": (
-            "Candidate and registered incumbent share identical RandomForestClassifier "
-            "weights (max probability difference 1.11e-16) and identical probability "
-            "metrics (PR-AUC=0.2083, RMSE=0.2148, R2=0.0841), both beating the Naive "
-            "baseline on PR-AUC (0.1304) and probability RMSE (0.2718). On thresholded "
-            "binary F1, threshold 0.15 improves over incumbent threshold 0.05 "
-            "(0.3002 vs 0.2178), while Naive 24h persistence achieves binary F1 0.3057."
-        )
+        "note": "Candidate and serving incumbent were scored on the same validation timestamps."
     }
 }
 
@@ -243,13 +235,14 @@ metadata = {
     "selection": "monsoon_holdout_validation",
     "validation_period": "2024-07-01 to 2024-10-31",
     "validation_metrics": validation_metrics,
-    "incumbent_validation_metrics": threshold_comparison["0.05"],
+    "incumbent_registry_version": incumbent_version,
+    "incumbent_validation_metrics": incumbent_validation_metrics,
     "naive_validation_metrics": naive_validation_metrics,
     "same_protocol_comparison": same_protocol_comparison,
     "test_metrics": test_metrics,
     "incumbent_test_metrics": incumbent_test_metrics,
     "naive_test_metrics": naive_test_metrics,
-    "training_rows": len(X),
+    "training_rows": len(X_fit),
     "threshold": best_threshold,
     "features": features
 }

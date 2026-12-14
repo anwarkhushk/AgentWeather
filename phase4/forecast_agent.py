@@ -8,6 +8,7 @@ import pandas as pd
 
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
+from model_registry_champions import ACTIVE_CHAMPION_CONTRACT, resolve_registry_champion
 from phase4.config import (
     AQI_LSTM_FEATURES,
     FINAL_MODEL_SELECTION_PATH,
@@ -94,6 +95,8 @@ class ForecastAgent:
         self.model_registry = model_registry
         self.post_fix_cutoff_utc = POST_FIX_INGESTION_CUTOFF_UTC
         self._loaded_models: dict[str, Any] = {}
+        self._serving_versions = {}
+        self._serving_approvals = {}
         self._last_raw_features_df: pd.DataFrame | None = None
         self._last_commit_provenance: dict[str, Any] | None = None
 
@@ -226,42 +229,50 @@ class ForecastAgent:
 
         import tensorflow as tf
 
-        # 1. AQI LSTM (v1)
-        aqi_dir = self._resolve_registry_artifact_dir("aqi_lstm", 1)
+        if self.use_remote_hopsworks:
+            self._ensure_remote_hopsworks_connected()
+            for metric, config in ACTIVE_CHAMPION_CONTRACT.items():
+                version, approval = resolve_registry_champion(self.model_registry, metric, config)
+                self._serving_versions[config["registry_model"]] = version
+                if approval:
+                    self._serving_approvals[metric] = approval
+
+        # 1. AQI LSTM
+        aqi_dir = self._resolve_registry_artifact_dir("aqi_lstm", self._serving_versions.get("aqi_lstm", 1))
         aqi_model = tf.keras.models.load_model(aqi_dir / "lstm_aqi_final.keras")
         aqi_f_scaler = joblib.load(aqi_dir / "lstm_feature_scaler.pkl")
         aqi_t_scaler = joblib.load(aqi_dir / "lstm_target_scaler.pkl")
 
         # 2. SARIMAX weather models
         temp_sarimax = joblib.load(
-            self._resolve_registry_artifact_dir("temperature_sarimax", 2)
+            self._resolve_registry_artifact_dir("temperature_sarimax", self._serving_versions.get("temperature_sarimax", 2))
             / "temperature_sarimax.pkl"
         )
         hum_sarimax = joblib.load(
-            self._resolve_registry_artifact_dir("humidity_sarimax", 1)
+            self._resolve_registry_artifact_dir("humidity_sarimax", self._serving_versions.get("humidity_sarimax", 1))
             / "humidity_sarimax.pkl"
         )
         precip_sarimax = joblib.load(
-            self._resolve_registry_artifact_dir("precipitation_sarimax", 1)
+            self._resolve_registry_artifact_dir("precipitation_sarimax", self._serving_versions.get("precipitation_sarimax", 1))
             / "precipitation_sarimax.pkl"
         )
         uv_sarimax = joblib.load(
-            self._resolve_registry_artifact_dir("uv_sarimax", 1)
+            self._resolve_registry_artifact_dir("uv_sarimax", self._serving_versions.get("uv_sarimax", 1))
             / "uv_sarimax.pkl"
         )
         wind_sarimax = joblib.load(
-            self._resolve_registry_artifact_dir("wind_speed_sarimax", 1)
+            self._resolve_registry_artifact_dir("wind_speed_sarimax", self._serving_versions.get("wind_speed_sarimax", 1))
             / "wind_speed_sarimax.pkl"
         )
 
         # 3. Rain probability Random Forest (v1)
         rain_rf = joblib.load(
-            self._resolve_registry_artifact_dir("rain_probability_rf", 1)
+            self._resolve_registry_artifact_dir("rain_probability_rf", self._serving_versions.get("rain_probability_rf", 1))
             / "rain_classifier_rf.pkl"
         )
 
         # 4. Multi-target Weather LSTM (v1) — champion for Wind direction
-        w_lstm_dir = self._resolve_registry_artifact_dir("weather_multimetric_lstm", 1)
+        w_lstm_dir = self._resolve_registry_artifact_dir("weather_multimetric_lstm", self._serving_versions.get("weather_multimetric_lstm", 1))
         w_lstm_model = tf.keras.models.load_model(
             w_lstm_dir / "weather_multimetric_lstm.keras"
         )
@@ -478,6 +489,9 @@ class ForecastAgent:
         )
         monsoon_threshold = float(rain_meta.get("threshold", 0.15))
         registered_threshold = 0.05
+        rain_approval = self._serving_approvals.get("Rain probability")
+        if rain_approval:
+            registered_threshold = float(rain_approval["probability_threshold"])
         naive_rain_24h = int(float(latest_row["precipitation"]) > 0.1)
 
         # 6. UV Index 24h-ahead forecast via Naive baseline (selected on validation)
@@ -693,8 +707,25 @@ class ForecastAgent:
             },
         }
 
+        promoted_baseline_predictions = {
+            "Precipitation": precip_sarimax_comp,
+            "UV": uv_sarimax_comp,
+            "Wind speed": wind_speed_sarimax_comp,
+        }
         for metric_name, entry in forecasts.items():
             entry_meta = dict(entry.get("metadata") or {})
+            approval = self._serving_approvals.get(metric_name)
+            if approval:
+                entry["model_version"] = str(approval["version"])
+                entry["selection_status"] = "VALIDATION_PROMOTED"
+                entry_meta["promoted_validation_rmse"] = approval["validation_rmse"]
+                entry_meta["validation_RMSE"] = approval["validation_rmse"]
+                if metric_name in promoted_baseline_predictions:
+                    entry["forecast_value"] = round(promoted_baseline_predictions[metric_name], 4)
+                    entry["model_name"] = approval["model_name"]
+                    entry["model_family"] = "statistical_sarimax"
+                    entry_meta.pop("note", None)
+                    entry_meta.pop("registered_comparison_model", None)
             entry_meta.update(shared_provenance_meta)
             entry_meta["data_provenance"] = METRIC_DATA_PROVENANCE.get(
                 metric_name, "historical_reference_data"

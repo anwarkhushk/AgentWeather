@@ -94,6 +94,7 @@ class WeatherAgentState(TypedDict, total=False):
     retrain_triggered: bool
     retrain_action_details: dict[str, Any]
     team_notifications: list[str]
+    forecast_history_source: str
 
     # Weather Report Agent output
     weather_report: str

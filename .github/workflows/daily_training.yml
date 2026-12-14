@@ -12,7 +12,7 @@ concurrency:
 
 jobs:
   train_and_evaluate:
-    name: Feature Store Model Training, Validation & Promotion Review
+    name: Feature Store Model Training, Validation & Promotion
     runs-on: ubuntu-latest
     timeout-minutes: 90
     env:
@@ -110,14 +110,15 @@ jobs:
           python train_multimetric_lstm.py
           python evaluate_rain_classifier_candidate.py
 
-      - name: Select validation winners & run promotion gate review (decision-only mode)
+      - name: Promote compatible models passing the validation gate
         run: |
           python model_promotion.py
           python select_best_models.py
           python promotion_review.py
-          python phase5_promote_models.py --run-start-epoch-file .phase5_training_start_epoch
+          python phase5_promote_models.py --run-start-epoch-file .phase5_training_start_epoch --apply-registry-writes
 
       - name: Upload validation and promotion review artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: agentweather-training-validation-reports

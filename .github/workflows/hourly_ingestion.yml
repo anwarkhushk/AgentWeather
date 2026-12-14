@@ -27,6 +27,7 @@ jobs:
     timeout-minutes: 45
     outputs:
       retrain_triggered: ${{ steps.check_drift.outputs.retrain_triggered }}
+      drift_notice: ${{ steps.check_drift.outputs.drift_notice }}
     env:
       HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
       OPENWEATHER_API_KEY: ${{ secrets.OPENWEATHER_API_KEY }}
@@ -308,14 +309,16 @@ jobs:
           from pathlib import Path
 
           state_path = Path("phase4_storage/shared_state.json")
-          retrain = False
-          if state_path.exists():
-              state = json.loads(state_path.read_text(encoding="utf-8"))
-              retrain = bool(state.get("retrain_triggered", False))
+          state = json.loads(state_path.read_text(encoding="utf-8"))
+          retrain = bool(state.get("retrain_triggered", False))
+          notices = state.get("team_notifications", [])
+          if retrain and not notices:
+              raise RuntimeError("Drift-triggered training expected a team notice.")
 
           val = "true" if retrain else "false"
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
               out.write(f"retrain_triggered={val}\n")
+              out.write("drift_notice=" + json.dumps(notices, ensure_ascii=True) + "\n")
           print(f"Drift Agent retrain_triggered={val}")
           '
 
@@ -325,3 +328,41 @@ jobs:
     if: needs.hourly_pipeline.outputs.retrain_triggered == 'true'
     uses: ./.github/workflows/daily_training.yml
     secrets: inherit
+
+  notify_team:
+    name: Notify team of detected drift
+    needs: hourly_pipeline
+    if: needs.hourly_pipeline.outputs.retrain_triggered == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      issues: write
+    steps:
+      - name: Assign a GitHub issue for the drift incident
+        uses: actions/github-script@v7
+        env:
+          DRIFT_NOTICE: ${{ needs.hourly_pipeline.outputs.drift_notice }}
+          TEAM_ASSIGNEES: ${{ vars.DRIFT_ALERT_ASSIGNEES }}
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const assignees = (process.env.TEAM_ASSIGNEES || owner)
+              .split(',').map(user => user.trim()).filter(Boolean);
+            const title = `AgentWeather drift detected in run ${context.runId}`;
+            const notices = JSON.parse(process.env.DRIFT_NOTICE);
+            if (!Array.isArray(notices) || !notices.length || !assignees.length) {
+              throw new Error('A drift notice and at least one assignee are required.');
+            }
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner, repo, creator: 'github-actions[bot]', state: 'all', per_page: 100,
+            });
+            const existing = issues.find(issue => !issue.pull_request && issue.title === title);
+            const runUrl = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+            const issue = existing || (await github.rest.issues.create({
+              owner, repo, title, assignees,
+              body: notices.map(notice => `- ${notice}`).join('\n')
+                + `\n\n[Open workflow and retraining status](${runUrl})`,
+            })).data;
+            if (!assignees.every(user => issue.assignees.some(account => account.login.toLowerCase() === user.toLowerCase()))) {
+              throw new Error(`Verify drift issue assignees on ${issue.html_url}`);
+            }
+            await core.summary.addLink('Team drift notification', issue.html_url).write();

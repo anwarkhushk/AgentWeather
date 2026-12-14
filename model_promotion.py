@@ -1,3 +1,6 @@
+from math import isfinite
+
+
 def should_promote(candidate, incumbent, baseline, direction="lower"):
     """
     Compare validation scores only.
@@ -15,7 +18,7 @@ def should_promote(candidate, incumbent, baseline, direction="lower"):
     if any(value is None for value in values):
         return False, "Missing comparable validation score."
 
-    if not all(isinstance(value, (int, float)) for value in values):
+    if not all(isinstance(value, (int, float)) and isfinite(value) for value in values):
         return False, "Validation scores must be numeric."
 
     if direction == "lower":

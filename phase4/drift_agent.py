@@ -337,9 +337,10 @@ class DriftAgent:
         event_timestamp: str | None = None,
         as_of_timestamp: pd.Timestamp | str | None = None,
         commit_provenance: dict[str, Any] | None = None,
+        active_forecasts: dict[str, ForecastEntry] | None = None,
     ) -> dict[str, DriftLogEntry]:
         """
-        Compare recent forecast errors against Phase 3 validation RMSE baselines.
+        Compare recent forecast errors against the active models' validation RMSE baselines.
         Safeguards:
         - Filters actual reference observations strictly to `timestamp <= as_of_karachi.floor('h')`
           and, when `commit_provenance` is provided, strictly to verified post-fix Hudi
@@ -403,12 +404,29 @@ class DriftAgent:
                 },
             )
 
-            all_metric_forecasts = [r for r in ledger if r.get("metric") == metric]
-            valid_metric_forecasts = [
-                r for r in all_metric_forecasts if not is_legacy_future_origin_forecast(r)
-            ]
-            excluded_legacy_count = len(all_metric_forecasts) - len(valid_metric_forecasts)
-            metric_forecasts = valid_metric_forecasts[-lookback:]
+            active = (active_forecasts or {}).get(metric, {})
+            active_model = active.get("model_name"), str(active.get("model_version"))
+            promoted_rmse = (active.get("metadata") or {}).get("promoted_validation_rmse")
+            if promoted_rmse is not None:
+                val_rmse = float(promoted_rmse)
+
+            eligible_by_target = {}
+            excluded_legacy_count = 0
+            for record in ledger:
+                if record.get("metric") != metric:
+                    continue
+                if is_legacy_future_origin_forecast(record):
+                    excluded_legacy_count += 1
+                    continue
+                if active and (record.get("model_name"), str(record.get("model_version"))) != active_model:
+                    continue
+                target = _normalize_karachi_naive(pd.to_datetime(record.get("target_timestamp"), errors="coerce"))
+                if pd.isna(target) or target > as_of_karachi:
+                    continue
+                existing = eligible_by_target.get(target)
+                if existing is None or str(record.get("run_id", "")) > str(existing.get("run_id", "")):
+                    eligible_by_target[target] = record
+            metric_forecasts = [eligible_by_target[t] for t in sorted(eligible_by_target)[-lookback:]]
 
             # Metrics with no ground-truth sensor or independent reference (e.g., model-derived UV)
             if not prov_info["allow_reference_rmse_evaluation"]:
@@ -658,7 +676,10 @@ class DriftAgent:
                 else live_data
             )
 
-            persisted_ledger = self.ledger_store.read_forecast_ledger()
+            history_source = state.get("forecast_history_source", "local_forecast_ledger_jsonl")
+            persisted_ledger = (
+                [] if history_source == "hopsworks:forecast_ledger_v1" else self.ledger_store.read_forecast_ledger()
+            )
             state_ledger = list(state.get("forecast_ledger_entries") or [])
             combined_ledger: list[ForecastEntry] = []
             seen_keys: set[tuple[str, str, str]] = set()
@@ -691,7 +712,10 @@ class DriftAgent:
                 actual_observations_df=effective_actual_df,
                 forecast_ledger_records=combined_ledger,
                 commit_provenance=commit_provenance,
+                active_forecasts=state.get("forecasts") if history_source == "hopsworks:forecast_ledger_v1" else None,
             )
+            for entry in model_drift.values():
+                entry["details"]["forecast_history_source"] = history_source
 
             all_entries = list(data_drift.values()) + list(model_drift.values())
             persist_result = self.ledger_store.record_drift_events(all_entries)
