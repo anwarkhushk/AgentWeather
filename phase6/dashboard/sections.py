@@ -112,7 +112,7 @@ def render_overview(
 
     alerts = meta.get("alerts")
     if alerts is None:
-        alert_pill = ("Alerts: local-only", "neutral")
+        alert_pill = ("Alerts: unavailable", "neutral")
     elif alerts:
         alert_pill = (f"{len(alerts)} active alert(s)", "error")
     else:
@@ -295,8 +295,8 @@ def render_overview(
         if alerts is None:
             st.markdown(
                 notice_html(
-                    "Alert records not stored in Hopsworks",
-                    "Hopsworks Feature Groups store forecast_ledger, agent_call_log, and drift_log. Hazard alert lists are persisted in local shared_state.json and are not fabricated in remote-only mode.",
+                    "No alert record for this run",
+                    "The matching weather report log has no recorded alert list.",
                     tone="info",
                 ),
                 unsafe_allow_html=True,
@@ -1388,8 +1388,8 @@ def render_agent_activity(ops_bundle: dict[str, Any]) -> None:
         if alerts is None:
             st.markdown(
                 notice_html(
-                    "Alerts unavailable from remote Feature Groups",
-                    "Hopsworks Feature Groups store forecast_ledger, agent_call_log, and drift_log. Alert lists are only stored in local phase4_storage/shared_state.json and are never fabricated.",
+                    "No alert record for this run",
+                    "The matching weather report log has no recorded alert list.",
                     tone="info",
                 ),
                 unsafe_allow_html=True,
@@ -1400,7 +1400,7 @@ def render_agent_activity(ops_bundle: dict[str, Any]) -> None:
             st.markdown(
                 notice_html(
                     "No active hazard alerts recorded",
-                    "shared_state.json records `alerts: []` and `new_alerts_triggered: false` for the latest operational run.",
+                    "The latest operational run recorded an empty alert list.",
                     tone="ok",
                 ),
                 unsafe_allow_html=True,

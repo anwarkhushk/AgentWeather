@@ -670,7 +670,7 @@ def reconstruct_remote_shared_state(
 ) -> dict[str, Any] | None:
     """
     Reconstruct a read-only shared_state view from Hopsworks operational Feature Groups
-    without fabricating unavailable fields (alerts, node_statuses, run_type, retrain_triggered).
+    and recover recorded alerts from the matching weather report prompt.
     """
     latest_run_id = _select_latest_run_id_from_ledger(ledger_records)
     if not latest_run_id:
@@ -697,6 +697,22 @@ def reconstruct_remote_shared_state(
     ]
     latest_report_call = matching_reports[-1] if matching_reports else None
 
+    alerts = None
+    if latest_report_call:
+        _, marker, raw_alerts = str(latest_report_call.get("prompt") or "").rpartition(
+            "\nTriggered Alerts: "
+        )
+        if marker:
+            try:
+                parsed_alerts = json.loads(raw_alerts)
+            except json.JSONDecodeError:
+                parsed_alerts = None
+            if isinstance(parsed_alerts, list) and all(
+                isinstance(alert, dict) and alert.get("run_id") == latest_run_id
+                for alert in parsed_alerts
+            ):
+                alerts = parsed_alerts
+
     drift_detected: bool | None = (
         any(bool(d.get("drift_detected")) for d in run_drifts) if run_drifts else None
     )
@@ -711,10 +727,8 @@ def reconstruct_remote_shared_state(
         "feature_timestamp": sample.get("feature_timestamp"),
         "target_timestamp": sample.get("target_timestamp"),
         "forecasts": forecasts,
-        # Alerts, node_statuses, and retrain_triggered are not stored in Hopsworks FGs;
-        # leave as None/{} so the UI never fabricates them.
-        "alerts": None,
-        "new_alerts_triggered": None,
+        "alerts": alerts,
+        "new_alerts_triggered": bool(alerts) if alerts is not None else None,
         "weather_report": str(latest_report_call["response"]).strip() if latest_report_call else "",
         "weather_report_source": (
             str(latest_report_call.get("model") or "hopsworks:agent_call_log_v1")
