@@ -4,6 +4,7 @@ import re
 from typing import Any
 import pandas as pd
 
+from forecast_ledger_state import STATE_FEATURE_GROUP, alerts_from_report_prompt, encode_checkpoint, latest_checkpoint
 from materialization import insert_and_materialize
 from phase4.config import (
     AGENT_CALL_LOG_FG_NAME,
@@ -257,26 +258,66 @@ class LedgerStore:
 
         return {}
 
+    def read_remote_shared_state(self) -> dict[str, Any]:
+        # FeatureStore.get_feature_group returns None for an uncreated group.
+        if self.feature_store is None:
+            import hopsworks
+
+            self.feature_store = hopsworks.login(engine="python").get_feature_store()
+        name, version = STATE_FEATURE_GROUP
+        fg = self.feature_store.get_feature_group(name=name, version=version)
+        return latest_checkpoint(fg.read(), include_inputs=True) if fg is not None else {}
+
+    def recover_legacy_alerts(self, run_id: str) -> list[dict[str, Any]]:
+        fg = self.feature_store.get_feature_group(
+            name=AGENT_CALL_LOG_FG_NAME, version=AGENT_CALL_LOG_FG_VERSION
+        )
+        if fg is None:
+            return []
+        calls = fg.read()
+        if calls.empty:
+            return []
+        matches = calls.loc[
+            calls["run_id"].eq(run_id) & calls["agent_name"].eq("weather_report_agent")
+        ].sort_values("timestamp")
+        if matches.empty:
+            return []
+        return alerts_from_report_prompt(matches.iloc[-1]["prompt"], run_id) or []
+
     def save_shared_state(self, state: dict[str, Any]) -> None:
-        """Persist shared graph state snapshot to the local Forecast Ledger state file."""
-        serializable = {
-            "run_id": state.get("run_id"),
-            "run_type": state.get("run_type"),
-            "run_timestamp": state.get("run_timestamp"),
-            "feature_timestamp": state.get("feature_timestamp"),
-            "target_timestamp": state.get("target_timestamp"),
-            "forecasts": state.get("forecasts", {}),
-            "alerts": state.get("alerts", []),
-            "new_alerts_triggered": state.get("new_alerts_triggered", False),
-            "weather_report": state.get("weather_report", ""),
-            "weather_report_source": state.get("weather_report_source", ""),
-            "drift_detected": state.get("drift_detected", False),
-            "retrain_triggered": state.get("retrain_triggered", False),
-            "team_notifications": state.get("team_notifications", []),
-            "node_statuses": state.get("node_statuses", {}),
-        }
-        with open(self.shared_state_path, "w", encoding="utf-8") as f:
-            json.dump(serializable, f, indent=2, default=str)
+        """Persist a full run checkpoint linked to its forecasts by run_id."""
+        serializable = dict(state)
+        features = serializable.get("live_features_df")
+        if isinstance(features, pd.DataFrame):
+            serializable["live_features_df"] = json.loads(
+                features.to_json(orient="split", date_format="iso", double_precision=15)
+            )
+        temp_path = self.shared_state_path.with_suffix(".tmp")
+        temp_path.write_text(json.dumps(serializable, default=str), encoding="utf-8")
+        temp_path.replace(self.shared_state_path)
+        if not self.enable_remote_writes:
+            return
+
+        name, version = STATE_FEATURE_GROUP
+        completed = not state.get("errors") and not any(
+            str(status).startswith("FAILED") for status in state.get("node_statuses", {}).values()
+        )
+        status = self._maybe_write_remote_feature_group(
+            fg_name=name,
+            fg_version=version,
+            description="AgentWeather Forecast Ledger shared LangGraph state by forecast run",
+            primary_key=["run_id"],
+            event_time="run_timestamp",
+            records=[{
+                "run_id": state["run_id"],
+                "run_timestamp": state["run_timestamp"],
+                "completed": completed,
+                "checkpoint": encode_checkpoint(serializable),
+            }],
+        )
+        if not status.get("executed"):
+            raise RuntimeError(f"Could not persist remote forecast state: {status.get('error', status)}")
+        print(f"Saved remote forecast state: {name} v{version} ({state['run_id']})")
 
     def read_forecast_ledger(
         self,

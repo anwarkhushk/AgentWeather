@@ -647,6 +647,7 @@ class DriftAgent:
         live_df: pd.DataFrame | None = None,
         reference_df: pd.DataFrame | None = None,
         actual_observations_df: pd.DataFrame | None = None,
+        remote_forecast_history: list[ForecastEntry] | None = None,
     ) -> AgentWeatherState:
         """LangGraph node entrypoint for the Drift Agent."""
         run_id = state.get("run_id", "run_default")
@@ -678,7 +679,9 @@ class DriftAgent:
 
             history_source = state.get("forecast_history_source", "local_forecast_ledger_jsonl")
             persisted_ledger = (
-                [] if history_source == "hopsworks:forecast_ledger_v1" else self.ledger_store.read_forecast_ledger()
+                remote_forecast_history
+                if remote_forecast_history is not None
+                else self.ledger_store.read_forecast_ledger()
             )
             state_ledger = list(state.get("forecast_ledger_entries") or [])
             combined_ledger: list[ForecastEntry] = []

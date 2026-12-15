@@ -219,6 +219,8 @@ def _safe_read_csv(path: Path, parse_timestamp: bool = True) -> tuple[pd.DataFra
 # Operational Phase 4 Loaders (Hopsworks Read-Only + Automatic Local Fallback)
 # ---------------------------------------------------------------------------
 
+from forecast_ledger_state import STATE_FEATURE_GROUP, alerts_from_report_prompt, latest_checkpoint
+
 HOPSWORKS_FORECAST_LEDGER_FG = ("forecast_ledger", 1)
 HOPSWORKS_AGENT_CALL_LOG_FG = ("agent_call_log", 1)
 HOPSWORKS_DRIFT_LOG_FG = ("drift_log", 1)
@@ -697,21 +699,10 @@ def reconstruct_remote_shared_state(
     ]
     latest_report_call = matching_reports[-1] if matching_reports else None
 
-    alerts = None
-    if latest_report_call:
-        _, marker, raw_alerts = str(latest_report_call.get("prompt") or "").rpartition(
-            "\nTriggered Alerts: "
-        )
-        if marker:
-            try:
-                parsed_alerts = json.loads(raw_alerts)
-            except json.JSONDecodeError:
-                parsed_alerts = None
-            if isinstance(parsed_alerts, list) and all(
-                isinstance(alert, dict) and alert.get("run_id") == latest_run_id
-                for alert in parsed_alerts
-            ):
-                alerts = parsed_alerts
+    alerts = (
+        alerts_from_report_prompt(latest_report_call.get("prompt"), latest_run_id)
+        if latest_report_call else None
+    )
 
     drift_detected: bool | None = (
         any(bool(d.get("drift_detected")) for d in run_drifts) if run_drifts else None
@@ -1006,6 +997,20 @@ def load_hopsworks_operational_bundle(
         call_records=call_records,
         drift_records=drift_records,
     )
+    if reconstructed_state:
+        checkpoint_df, _ = _read_fg_df(*STATE_FEATURE_GROUP)
+        try:
+            checkpoint = latest_checkpoint(checkpoint_df, run_id=reconstructed_state["run_id"])
+        except (ValueError, OSError, KeyError) as exc:
+            warnings[STATE_FEATURE_GROUP[0]] = _sanitize_error_message(exc, [api_key])
+            checkpoint = {}
+        if checkpoint:
+            dashboard_keys = (
+                "run_type", "run_timestamp", "alerts", "new_alerts_triggered",
+                "weather_report", "weather_report_source", "drift_detected",
+                "retrain_triggered", "node_statuses", "state_source",
+            )
+            reconstructed_state.update({key: checkpoint[key] for key in dashboard_keys if key in checkpoint})
 
     return {
         "shared_state": reconstructed_state,

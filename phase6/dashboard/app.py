@@ -20,8 +20,9 @@ from typing import Any
 import streamlit as st
 
 DASHBOARD_DIR = Path(__file__).resolve().parent
-if str(DASHBOARD_DIR) not in sys.path:
-    sys.path.insert(0, str(DASHBOARD_DIR))
+for source_dir in (DASHBOARD_DIR.parent.parent, DASHBOARD_DIR):
+    if str(source_dir) not in sys.path:
+        sys.path.insert(0, str(source_dir))
 
 from data_loader import (
     extract_latest_forecasts,

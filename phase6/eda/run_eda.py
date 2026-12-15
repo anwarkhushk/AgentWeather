@@ -7,8 +7,7 @@ datasets.
 
 Strict boundaries:
 - Reads existing Phase 1-3 CSV datasets in read-only mode (never modifies them).
-- Writes outputs ONLY inside `phase6/eda/` (`phase6/eda/plots/` and
-  `phase6/eda/eda_summary.json`).
+- Writes plots and an EDA summary to the selected output directory.
 - Uses project-relative paths and requires no API keys or network access.
 - Does not silently remove outliers or impute missing values.
 - Handles circular wind direction with circular statistics (sin/cos & polar roses).
@@ -19,6 +18,7 @@ Strict boundaries:
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import site
@@ -984,11 +984,16 @@ def main() -> None:
     print("=" * 72)
     print("AGENTWEATHER PHASE 6 EDA COMPLETED SUCCESSFULLY")
     print("=" * 72)
-    print(f"Summary JSON: {SUMMARY_JSON_PATH.relative_to(PROJECT_ROOT)}")
-    print(f"Plots saved ({len(summary['generated_plots'])}): {PLOTS_DIR.relative_to(PROJECT_ROOT)}/")
+    print(f"Summary JSON: {SUMMARY_JSON_PATH}")
+    print(f"Plots saved ({len(summary['generated_plots'])}): {PLOTS_DIR}/")
     for p_name in summary["generated_plots"]:
         print(f"  - {p_name}")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Audit the historical AgentWeather data before training.")
+    parser.add_argument("--output-dir", type=Path, default=EDA_DIR)
+    args = parser.parse_args()
+    PLOTS_DIR = args.output_dir / "plots"
+    SUMMARY_JSON_PATH = args.output_dir / "eda_summary.json"
     main()

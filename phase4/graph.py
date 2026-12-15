@@ -36,6 +36,7 @@ def build_agentweather_graph(
     live_df: pd.DataFrame | None = None,
     reference_df: pd.DataFrame | None = None,
     actual_observations_df: pd.DataFrame | None = None,
+    remote_forecast_history: list | None = None,
 ):
     """
     Construct and compile the single LangGraph StateGraph containing all four
@@ -59,6 +60,7 @@ def build_agentweather_graph(
             live_df=live_df,
             reference_df=reference_df,
             actual_observations_df=actual_observations_df,
+            remote_forecast_history=remote_forecast_history,
         )
         if should_run_weather_report(next_state) == END:
             statuses = dict(next_state.get("node_statuses", {}))
@@ -122,7 +124,12 @@ def run_agentweather_pipeline(
     history = store.read_forecast_ledger(use_remote_hopsworks=True) if use_remote else []
     history_source = "hopsworks:forecast_ledger_v1" if use_remote else "local_forecast_ledger_jsonl"
     if use_remote:
-        prev_state = store.reconstruct_shared_state_from_ledger_records(history, source=history_source)
+        prev_state = store.read_remote_shared_state()
+        if not prev_state:
+            prev_state = store.reconstruct_shared_state_from_ledger_records(history, source=history_source)
+            if prev_state:
+                prev_state["alerts"] = store.recover_legacy_alerts(prev_state["run_id"])
+        print(f"Previous agent state: {prev_state.get('state_source', 'unavailable')} ({prev_state.get('run_id', 'none')})")
     else:
         prev_state = store.load_previous_shared_state()
     print(f"Forecast history source: {history_source}" + (f" ({len(history)} rows)" if use_remote else ""))
@@ -136,6 +143,7 @@ def run_agentweather_pipeline(
         "run_timestamp": datetime.now(timezone.utc).isoformat(),
         "previous_run_id": str(prev_state.get("run_id", "")),
         "previous_forecasts": dict(prev_state.get("forecasts", {})),
+        "previous_alerts": list(prev_state.get("alerts") or []),
         "latest_features": {},
         "forecasts": {},
         "forecast_list": [],
@@ -155,7 +163,7 @@ def run_agentweather_pipeline(
         "retrain_triggered": False,
         "retrain_action_details": {},
         "team_notifications": [],
-        "forecast_ledger_entries": history,
+        "forecast_ledger_entries": [],
         "forecast_history_source": history_source,
         "agent_call_logs": [],
         "drift_logs": [],
@@ -174,6 +182,7 @@ def run_agentweather_pipeline(
         live_df=live_df,
         reference_df=reference_df,
         actual_observations_df=actual_observations_df,
+        remote_forecast_history=history if use_remote else None,
     )
 
     final_state: AgentWeatherState = compiled_graph.invoke(initial_state)

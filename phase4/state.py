@@ -69,6 +69,7 @@ class WeatherAgentState(TypedDict, total=False):
     # Previous shared state loaded from Forecast Ledger
     previous_run_id: str
     previous_forecasts: Any
+    previous_alerts: list[AlertEntry]
 
     # Input data
     live_features_df: Any
@@ -84,6 +85,7 @@ class WeatherAgentState(TypedDict, total=False):
     alerts: list[AlertEntry]
     alert_status: str
     new_alerts_triggered: bool
+    new_alerts: list[AlertEntry]
 
     # Drift Agent output
     drift_events: list[DriftLogEntry]

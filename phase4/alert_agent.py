@@ -148,22 +148,31 @@ class AlertAgent:
 
         try:
             alerts = self.evaluate_forecasts(run_id=run_id, forecasts=forecasts)
-            new_alerts_triggered = len(alerts) > 0
+            # An active hazard can move to a different forecast hour without becoming a new incident.
+            previous = {
+                (alert["metric"], alert["severity"], alert["audience"])
+                for alert in state.get("previous_alerts", [])
+            }
+            new_alerts = [
+                alert for alert in alerts
+                if (alert["metric"], alert["severity"], alert["audience"]) not in previous
+            ]
+            new_alerts_triggered = bool(new_alerts)
 
             remote_err = None
-            if self.use_llm_enrichment and alerts:
+            if self.use_llm_enrichment and new_alerts:
                 sys_prompt = (
                     "You are the AgentWeather Alert Agent. Summarize the active "
                     "weather and AQI hazard alerts concisely for general public, "
                     "sensitive groups, and outdoor workers."
                 )
-                user_prompt = f"Active alerts: {alerts}"
+                user_prompt = f"New alerts: {new_alerts}"
                 _text, _src, log_entry = self.llm_client.generate_with_fallback(
                     run_id=run_id,
                     agent_name="alert_agent",
                     system_prompt=sys_prompt,
                     user_prompt=user_prompt,
-                    fallback_fn=lambda: f"{len(alerts)} audience-specific hazard alerts triggered.",
+                    fallback_fn=lambda: f"{len(new_alerts)} new audience-specific hazard alerts triggered.",
                 )
                 persist_result = self.ledger_store.record_agent_calls([log_entry])
                 remote_err = persist_result.get("remote", {}).get("error")
@@ -186,7 +195,8 @@ class AlertAgent:
                 {
                     "agent": "alert_agent",
                     "status": node_status,
-                    "alerts_triggered": len(alerts),
+                    "active_alerts": len(alerts),
+                    "new_alerts": len(new_alerts),
                 }
             )
             return {
@@ -194,6 +204,7 @@ class AlertAgent:
                 "alerts": alerts,
                 "alert_status": node_status,
                 "new_alerts_triggered": new_alerts_triggered,
+                "new_alerts": new_alerts,
                 "run_report": bool(is_daily or new_alerts_triggered),
                 "agent_call_logs": call_logs,
                 "node_statuses": node_statuses,

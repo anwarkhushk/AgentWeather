@@ -867,7 +867,6 @@ def evaluate_all_promotions(
             "would_write_to_registry": would_write,
             "registry_write_executed": write_executed,
             "new_registered_version": new_version,
-            "activation_requires_phase4_pin_update": True,
         }
 
     report = {
@@ -879,15 +878,9 @@ def evaluate_all_promotions(
         ),
         "run_start_epoch": run_start_epoch,
         "any_registry_write_executed": any_registry_write,
-        "activation_limitation": (
-            "Phase 4 ForecastAgent._load_registry_models() and generate_forecasts() "
-            "use hardcoded (model_name, version) pins (e.g., temperature_sarimax v2, "
-            "aqi_lstm v1) and fixed Naive baseline assignments for Precipitation, UV, "
-            "and Wind speed. Because Phase 1-4 files are frozen, a newly registered "
-            "Hopsworks Model Registry version (e.g., v3) cannot automatically become "
-            "active at inference time without a manual version-pin update in "
-            "phase4/forecast_agent.py and multimetric_results/promotion_review.json. "
-            "Production Model Registry writes therefore remain disabled by default."
+        "activation_policy": (
+            "The Forecast Agent serves compatible versions with a verified validation approval tag. "
+            "The gate checks the incumbent and naive baseline before registering artifacts."
         ),
         "metrics": decisions,
     }

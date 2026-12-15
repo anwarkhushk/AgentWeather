@@ -33,15 +33,15 @@ APIS = {
 }
 
 
-def fetch_historical_data(name, config):
+def fetch_historical_data(name, config, start_date=START_DATE, end_date=END_DATE, output=None):
 
     print(f"\nFetching historical {name.upper()} data...")
 
     params = {
         "latitude": LATITUDE,
         "longitude": LONGITUDE,
-        "start_date": START_DATE,
-        "end_date": END_DATE,
+        "start_date": start_date,
+        "end_date": end_date,
         "hourly": config["hourly"],
         "timezone": "Asia/Karachi"
     }
@@ -79,9 +79,9 @@ def fetch_historical_data(name, config):
         df["timestamp"].duplicated().sum())
 
     # Save CSV
-    df.to_csv(config["output"], index=False)
-
-    print(f"\nSaved successfully: {config['output']}")
+    output = output or config["output"]
+    df.to_csv(output, index=False)
+    print(f"\nSaved successfully: {output}")
 
     return df
 

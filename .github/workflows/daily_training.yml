@@ -2,7 +2,7 @@ name: Daily & Drift-Triggered Model Training Pipeline
 
 on:
   schedule:
-    - cron: "30 2 * * *"
+    - cron: "43 2 * * *"
   workflow_call:
   workflow_dispatch:
 
@@ -83,6 +83,18 @@ jobs:
               print(f"Active Hopsworks materialization jobs found: {active_jobs}. Waiting {POLL_INTERVAL_SECONDS}s...")
               time.sleep(POLL_INTERVAL_SECONDS)
           '
+
+      - name: Run exploratory data analysis before model fitting
+        run: |
+          python -m pip install matplotlib==3.10.9
+          python phase6/eda/run_eda.py --output-dir training-eda
+
+      - name: Upload pre-training EDA evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: agentweather-pre-training-eda
+          path: training-eda/
+          if-no-files-found: error
 
       - name: Record training run start timestamp for freshness verification
         run: |
