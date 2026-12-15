@@ -2,8 +2,8 @@ name: Hourly Feature Ingestion & Agentic Pipeline
 
 on:
   schedule:
-    - cron: "23 0-1,3-23 * * *"
-    - cron: "23 2 * * *"
+    - cron: "41 0-1,3-23 * * *"
+    - cron: "41 2 * * *"
   workflow_dispatch:
     inputs:
       run_type:
@@ -118,11 +118,11 @@ jobs:
           from datetime import datetime, timezone
 
           requested = os.environ.get("INPUT_RUN_TYPE", "").strip().lower()
-          schedule = os.environ.get("EVENT_SCHEDULE", "")
+          schedule = os.environ.get("EVENT_SCHEDULE", "").split()
           if requested in ("hourly", "daily"):
               run_type = requested
           elif schedule:
-              run_type = "daily" if schedule == "23 2 * * *" else "hourly"
+              run_type = "daily" if schedule[1] == "2" else "hourly"
           else:
               # Keep the existing automatic mode for manual runs.
               run_type = "daily" if datetime.now(timezone.utc).hour == 2 else "hourly"
