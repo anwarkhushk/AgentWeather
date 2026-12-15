@@ -25,6 +25,8 @@ for source_dir in (DASHBOARD_DIR.parent.parent, DASHBOARD_DIR):
         sys.path.insert(0, str(source_dir))
 
 from data_loader import (
+    AQI_EXPLANATION_FILENAME,
+    EXPLAINABILITY_DIR,
     extract_latest_forecasts,
     get_data_availability_status,
     load_eda_bundle,
@@ -136,8 +138,17 @@ def cached_model_metadata() -> dict[str, Any]:
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def cached_explainability() -> dict[str, Any]:
+def _cached_explainability(aqi_snapshot_mtime: int | None) -> dict[str, Any]:
     return load_explainability_bundle()
+
+
+def cached_explainability() -> dict[str, Any]:
+    snapshot = EXPLAINABILITY_DIR / AQI_EXPLANATION_FILENAME
+    try:
+        modified_at = snapshot.stat().st_mtime_ns
+    except FileNotFoundError:
+        modified_at = None
+    return _cached_explainability(modified_at)
 
 
 @st.cache_data(ttl=300, show_spinner=False)

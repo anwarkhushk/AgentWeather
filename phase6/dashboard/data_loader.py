@@ -27,6 +27,7 @@ PHASE4_STORAGE_DIR = PROJECT_ROOT / "phase4_storage"
 MULTIMETRIC_RESULTS_DIR = PROJECT_ROOT / "multimetric_results"
 EDA_DIR = PROJECT_ROOT / "phase6" / "eda"
 EXPLAINABILITY_DIR = PROJECT_ROOT / "phase6" / "explainability"
+AQI_EXPLANATION_FILENAME = "aqi_registry_explanation.json"
 
 # Canonical ordering of all 8 sub-targets across the 6 project brief metrics
 METRIC_ORDER = [
@@ -1386,7 +1387,7 @@ def load_model_selection_metadata(results_dir: Path = MULTIMETRIC_RESULTS_DIR) -
 
 def load_explainability_bundle(exp_dir: Path = EXPLAINABILITY_DIR) -> dict[str, Any]:
     summary, err = _safe_read_json(exp_dir / "explainability_summary.json")
-    aqi_registry_explanation, _ = _safe_read_json(exp_dir / "aqi_registry_explanation.json")
+    aqi_registry_explanation, _ = _safe_read_json(exp_dir / AQI_EXPLANATION_FILENAME)
     tables: dict[str, pd.DataFrame] = {}
     tables_dir = exp_dir / "tables"
     if tables_dir.exists():

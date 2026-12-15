@@ -656,7 +656,7 @@ def render_explainability(exp_bundle: dict[str, Any]) -> None:
             unsafe_allow_html=True,
         )
         if "model_provenance_summary" in tables and not tables["model_provenance_summary"].empty:
-            st.markdown(section_head_html("Verified model provenance & explainability methods"), unsafe_allow_html=True)
+            st.markdown(section_head_html("Phase 3 model provenance & explainability methods"), unsafe_allow_html=True)
             st.dataframe(tables["model_provenance_summary"], width="stretch", hide_index=True)
         with st.expander("View high-resolution architecture summary figure", icon=":material/image:", expanded=True):
             _render_png(
