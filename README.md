@@ -18,7 +18,7 @@ AgentWeather is an end-to-end, automated forecasting system that predicts **six 
 | Layer | Technology |
 |---|---|
 | Language / Runtime | Python 3.10 |
-| Data Sources | OpenWeather 5-day/3-hour Forecast API; Open-Meteo Air Quality API; Open-Meteo Forecast API (UV); Open-Meteo ERA5 Archive API; Open-Meteo Historical-Forecast API |
+| Data Sources | OpenWeather Current Weather API; OpenWeather 5-day/3-hour Forecast API; Open-Meteo Air Quality API; Open-Meteo Forecast API (UV); Open-Meteo ERA5 Archive API; Open-Meteo Historical-Forecast API |
 | Data Engineering | pandas 2.3.3, NumPy 2.2.6 |
 | Feature Store & Model Registry | Hopsworks 5.2.3 (`hopsworks[python]`) |
 | Statistical Modelling | statsmodels 0.15.0 (SARIMAX) |
@@ -30,7 +30,7 @@ AgentWeather is an end-to-end, automated forecasting system that predicts **six 
 | Automation / MLOps | GitHub Actions (scheduled, dispatchable and workflow-called pipelines) |
 | Explainability | Integrated Gradients (TensorFlow), exact SARIMAX linear decomposition, Saabas tree-path attribution, permutation importance |
 | Visualisation & Dashboard | Streamlit ≥ 1.49, Plotly ≥ 5.22, Matplotlib 3.10.9 |
-| Testing | Python `unittest` (13 unit & integration tests) |
+| Testing | Python `unittest` (22 passing unit and integration tests in the follow-up audit) |
 
 ## Repository and Deployment
 
@@ -38,8 +38,13 @@ AgentWeather is an end-to-end, automated forecasting system that predicts **six 
 |---|---|
 | GitHub repository URL | [AgentWeather GitHub repository](https://github.com/anwarkhushk/AgentWeather) |
 | Public dashboard URL | [AgentWeather dashboard](https://agentweather.streamlit.app/) |
+| Latest successful hourly pipeline | [Run 49530167687](https://github.com/anwarkhushk/AgentWeather/actions/runs/49530167687), manual hourly-mode dispatch on 15 December 2026 |
+| Latest successful training and validation gate | [Run 49527643077](https://github.com/anwarkhushk/AgentWeather/actions/runs/49527643077), manual dispatch on 15 December 2026 |
+| Successful scheduled daily training | [Run 49352004341](https://github.com/anwarkhushk/AgentWeather/actions/runs/49352004341), earlier workflow revision |
+| Weather bulletin in daily mode | [Run 49355147156](https://github.com/anwarkhushk/AgentWeather/actions/runs/49355147156), manual daily-mode dispatch |
+| Project brief and readiness audit | [Final submission checklist](SUBMISSION_CHECKLIST.md) |
 
-> **Revision note (9 December 2026):** Deployment information and Phase 6 dashboard behaviour have been updated using the project implementation history through commit `491fc57d`. Earlier numerical results and operational log counts remain the original evidence snapshot; they are not refreshed measurements. The latest cloud redeployment and live remote connectivity have not been independently verified for this revision.
+> **Submission evidence update (15 December 2026, PKT).** The public app was reviewed across all six views and the latest workflow results were checked. The report retains the original offline evaluation and November local-run measurements. The updated production evidence is in §11.9. [Readiness and open items](SUBMISSION_CHECKLIST.md)
 
 ---
 
@@ -53,7 +58,7 @@ The system was built in six phases:
 2. **Phase 2 — Historical backfill and target generation.** A three-year (2023-01-01 → 2025-12-31) hourly observation archive of **26,304 records** retrieved from the Open-Meteo ERA5 archive and historical-forecast endpoints, expanded into lag/rolling/cyclical features and shifted by `-24` hours to create supervised 24-hour-ahead targets, then split chronologically into **20,865 training** and **5,223 testing** rows with a verified **24-hour purge gap** and zero timestamp overlap.
 3. **Phase 3 — Model training and evaluation.** Four model families (Naive 24-hour persistence, Random Forest, SARIMAX, LSTM) were trained and compared per target on a time-ordered validation split, with the test split held out. Champions were selected **on validation only**. Five of the eight sub-targets are served by trained models (AQI → LSTM, temperature → SARIMAX, humidity → SARIMAX, rain probability → Random Forest, wind direction → multi-target LSTM); **three sub-targets (precipitation amount, UV index, wind speed) are served by Naive 24-hour persistence**, because no ML candidate beat the persistence baseline on validation RMSE.
 4. **Phase 4 — LangGraph multi-agent system.** A `StateGraph` with four agents — Forecast, Alert, Drift and Weather Report — sharing a typed state object, backed by a persistent Forecast Ledger, Agent Call Log, Agent Failure Log and Drift Log, with a conditional edge that runs the Weather Report Agent only on daily runs or when new alerts fire.
-5. **Phase 5 — Automation and MLOps.** Two GitHub Actions workflows: hourly ingestion plus agent execution, and a daily training/evaluation/promotion-review pipeline that the hourly workflow can also invoke when the Drift Agent requests a retrain. The promotion step runs in **decision-only mode**; no automatic registry mutation is performed.
+5. **Phase 5 — Automation and MLOps.** GitHub Actions schedules hourly ingestion and daily training. A drift threshold breach requests extra training and an assigned GitHub issue. Training enables registry writes only for candidates that meet the same-family validation gate. The latest live run retained the serving models.
 6. **Phase 6 — EDA, explainability and dashboard.** A ten-plot exploratory analysis of the full archive, a model-specific explainability suite (Integrated Gradients, exact SARIMAX linear decomposition, Saabas tree-path attribution, circular angular sensitivity, exact persistence attribution) with nine plots and ten tables, and a six-section read-only Streamlit monitoring dashboard.
 
 **Final outcome.** The complete pipeline — ingestion, feature storage, training, selection, agentic serving, monitoring and analytics — is implemented and operational, with offline validation and test metrics recorded for every sub-target and operational agent telemetry recorded across eight local runs. The strongest results are on temperature (test RMSE `1.04 °C`, R² `0.937`) and UV index (test RMSE `0.59`, R² `0.936`); AQI forecasting reaches test R² `0.554` for the selected LSTM; wind speed and precipitation amount remain weak for every model family tested, and rain probability remains a low-precision minority-class problem. The system is deliberately honest about these outcomes: three sub-targets retain a persistence baseline rather than a trained model, and the report records each limitation explicitly rather than presenting the system as uniformly ML-driven.
@@ -166,7 +171,7 @@ flowchart TD
 
     subgraph GHA["GitHub Actions Automation"]
         WF1["hourly_ingestion.yml<br/>cron 5 * * * *"]
-        WF2["daily_training.yml<br/>cron 30 2 * * *<br/>+ workflow_call"]
+        WF2["daily_training.yml<br/>cron 43 2 * * *<br/>+ workflow_call"]
     end
 
     OW --> LIVE
@@ -197,14 +202,14 @@ flowchart TD
 
 - **The live window is small.** `merged_data.csv` holds **103 hourly rows**, against a training reference of 20,865 rows. This is sufficient for the 24-step sequences the LSTMs require, but it constrains long-lag features (see §6.7).
 - **The agents do not retrain.** The Drift Agent can *request* a retrain by setting `retrain_triggered`, which the hourly workflow reads and uses to call the training workflow. It never overwrites or re-registers a model itself.
-- **Logging is local-first with an opt-in remote path.** `phase4/ledger_store.py` always writes the five local artifacts under `phase4_storage/`, and additionally inserts into proposed Hopsworks Feature Groups (`forecast_ledger` v1, `agent_call_log` v1, `drift_log` v1) only when `AGENTWEATHER_ENABLE_REMOTE_WRITES=true`.
+- **Logging is local-first with an opt-in remote path.** `phase4/ledger_store.py` always writes the five local artifacts under `phase4_storage/`, and additionally inserts into proposed Hopsworks Feature Groups (`forecast_ledger` v1, `agent_call_log` v1, `drift_log` v1) when remote writes are enabled. GitHub Actions passes `--enable-remote-writes` explicitly.
 - **`agents/` is a compatibility shim.** The real implementation lives in `phase4/`; the `agents/` package re-exports it (`agents/graph.py` imports from `phase4.graph`) so that both import paths resolve.
 
 ---
 
 ## 3. Phase 1 — Feature Pipeline Development
 
-Phase 1 built the **live** hourly ingestion path. Its documented design and validation results are recorded in [`DATA_HANDDLING.md`](../DATA_HANDDLING.md).
+Phase 1 built the **live** hourly ingestion path. The steps below document data alignment, imputation and feature construction. [Live merge and feature script](merge_data.py)
 
 ### 3.1 Data Sources
 
@@ -355,6 +360,14 @@ Two safeguards accompany the shift. First, `target_engineering.py` **asserts str
 
 ### 4.5 Forecast-Only Latest 24-Hour Window
 
+The hourly workflow and historical backfill use [the same ingestion entry point](ingest_features.py) and the same alignment, bounded imputation and feature calculations. Live mode anchors recent weather to current observations and publishes the four operational groups. Date-range mode reads the checked-in historical archive or fetches the historical provider endpoints. It writes a feature export, a labelled training export, and a separate forecast-only export.
+
+```bash
+python ingest_features.py --start-date 2025-12-28 --end-date 2025-12-31 --output-dir /tmp/agentweather-backfill --fetch-archive
+```
+
+The direct provider run verified 96 hourly feature rows, 72 labelled rows and 24 forecast-only rows. Labels match the source observation at the exact target hour. The archive export keeps wind-speed feature values in m/s and wind-speed training targets in km/h, consistent with the existing training target. The original three-year supervised dataset below applies its own 168-hour lag warm-up.
+
 The final 24 rows of the archive have no observable `t + 24h` value and are therefore **removed from the modelling set** (`df.dropna(subset=["target_aqi_24h"])` in Phase 2A; `df.iloc[:-24]` in Phase 2B). The row arithmetic is fully reconciled:
 
 ```
@@ -364,7 +377,7 @@ The final 24 rows of the archive have no observable `t + 24h` value and are ther
 = 26,112  complete modelling rows
 ```
 
-In operation, that same final window is exactly what the Forecast Agent predicts: it is forecast-only by construction, never a training row.
+The final 24 archive rows have no labels and are excluded from the supervised tables. Live inference uses a separate, current observation window.
 
 ### 4.6 Training Data Preparation and the Chronological Split
 
@@ -607,7 +620,7 @@ Two further honest observations from the test table. First, **precipitation amou
 
 ## 6. Phase 4 — LangGraph Multi-Agent System
 
-Phase 4 adds an agentic reasoning layer on top of Phases 1–3 **without modifying any Phase 1–3 file**. Its design documentation is [`PHASE4_DOCUMENTATION.md`](../PHASE4_DOCUMENTATION.md).
+Phase 4 adds an agentic reasoning layer on top of Phases 1–3 **without modifying any Phase 1–3 file**. Its design documentation is [`PHASE4_DOCUMENTATION.md`](PHASE4_DOCUMENTATION.md).
 
 ### 6.1 Graph Architecture and Shared State
 
@@ -680,7 +693,7 @@ The alert layer is **deterministic rule evaluation, not learned reasoning**, and
 
 `phase4/weather_report_agent.py` produces one news-style 24-hour bulletin synthesising all eight forecasts and any triggered alerts. It calls the Groq Chat Completions API (`GROQ_MODEL`, default `llama-3.3-70b-versatile`) through `phase4/llm_client.py`, which implements retry, latency measurement, and a **deterministic template fallback** used whenever `GROQ_API_KEY` is unset or the API errors. Every call — successful or not — is logged with `prompt`, `response`, `latency_ms`, `status`, `error` and `model`; failures are additionally written to `agent_failure_log.jsonl`.
 
-The conditional edge `should_run_weather_report` runs this agent only when `run_type == "daily"` **or** `new_alerts_triggered == True`; otherwise the node status is `SKIPPED_HOURLY_NO_NEW_ALERT`. This keeps hourly LLM cost near zero while guaranteeing a bulletin whenever a hazard actually fires.
+The conditional edge runs the bulletin on the daily schedule, when a hazard first appears, when its severity changes, or when it returns after clearing. Each run keeps active advisories visible. Continuing alerts at the same severity do not regenerate the hourly bulletin.
 
 ### 6.5 Drift Agent
 
@@ -696,11 +709,11 @@ drift_detected = bool(
 
 **Model drift** — matches historical Forecast Ledger entries by `target_timestamp` against verified actual observations across all eight metrics, including 2-D sin/cos vector RMSE for wind direction and a Brier-style probability RMSE against `(precipitation > 0.1)` for rain probability. With at least `min_matched_observations = 3` matches it computes `RMSE_recent / RMSE_validation` against a threshold of `1.35`. **When actual `T + 24h` observations do not yet exist it records `status="insufficient_observations"` and never fabricates future actuals.**
 
-On drift it logs the event, emits a team notification, and **requests** an extra training run by setting `retrain_triggered` — it never overwrites or re-registers a model. `AGENTWEATHER_ENABLE_AUTO_RETRAIN` defaults to `false`, keeping retraining in safe request/schedule mode.
+On drift the agent logs the event and sets `retrain_triggered`. GitHub Actions uses that output to invoke training and open an assigned GitHub issue. The recipient defaults to the repository owner. No breach occurred in the latest live run, so the two dependent jobs skipped.
 
 ### 6.6 Persistent Logs and Shared-State Persistence
 
-`phase4/ledger_store.py` writes five local artifacts under `phase4_storage/` on every run, and supports opt-in insertion into three proposed Hopsworks Feature Groups.
+`phase4/ledger_store.py` writes the local run artifacts under `phase4_storage/` and supports inserts into three Hopsworks Feature Groups. The hourly workflow enables those inserts.
 
 | Artifact | File | Proposed Feature Group | Recorded Lines |
 |---|---|---|---:|
@@ -712,7 +725,7 @@ On drift it logs the event, emits a team notification, and **requests** an extra
 
 Each ledger entry carries `run_id`, `metric`, `forecast_value`, `unit`, `feature_timestamp`, `target_timestamp`, `forecast_horizon_hours`, `model_name`, `model_version`, `model_family`, `promotion_candidate`, `selection_status` and a `metadata` block (validation score, current observed value, comparison-model prediction, thresholds, compass direction, raw sin/cos). This is what makes every served number auditable after the fact.
 
-**State restoration.** Live GitHub Actions runs read prior forecasts from Hopsworks `forecast_ledger` v1. The Drift Agent matches matured forecasts for the currently serving model to verified observations. It keeps the newest forecast per target hour and uses the active model's validation RMSE. Offline runs use the local snapshot.
+**State restoration.** The hourly run reads forecasting history from `forecast_ledger` v1 for model drift. A linked `forecast_ledger_state` v1 group stores a compressed copy of the complete per-run LangGraph state under the same run ID. A new runner restores the latest completed checkpoint. The dashboard matches the checkpoint to its displayed forecast, so active alerts and agent outcomes remain visible even when no new bulletin runs.
 
 ### 6.7 Remote Versus Local Storage Behaviour
 
@@ -721,7 +734,7 @@ Each ledger entry carries `run_id`, `metric`, `forecast_value`, `unit`, `feature
 | Feature window | `merged_data.csv` (103 rows) | Hopsworks `weather_features` v2 |
 | Model artifacts | verified `registry_artifacts/` | Hopsworks Model Registry download; **no silent local fallback** |
 | Log writes | always local JSONL | local **plus** Feature Group inserts only when `AGENTWEATHER_ENABLE_REMOTE_WRITES=true` (default `false`) |
-| State restoration | local files | local files, then remote `forecast_ledger` v1 |
+| State restoration | local files | Hopsworks Forecast Ledger checkpoint; legacy ledger recovery when that group has no completed checkpoint |
 
 ### 6.8 Automated Test Suite
 
@@ -745,8 +758,8 @@ Two workflows, with the first able to call the second:
 
 | Workflow | File | Triggers | Runner / Timeout |
 |---|---|---|---|
-| **Hourly Feature Ingestion & Agentic Pipeline** | `.github/workflows/hourly_ingestion.yml` | `schedule: hourly at minute 5, with a separate 02:05 UTC report trigger`; `workflow_dispatch` with a `run_type` choice (`auto` / `hourly` / `daily`) | `ubuntu-latest`, 45 min |
-| **Daily & Drift-Triggered Model Training Pipeline** | `.github/workflows/daily_training.yml` | `schedule: cron "30 2 * * *"`; `workflow_call`; `workflow_dispatch` | `ubuntu-latest`, 90 min |
+| **Hourly Feature Ingestion & Agentic Pipeline** | `.github/workflows/hourly_ingestion.yml` | `schedule: hourly at minute 23, with a separate 02:23 UTC report trigger`; `workflow_dispatch` with a `run_type` choice (`auto` / `hourly` / `daily`) | `ubuntu-latest`, 45 min |
+| **Daily & Drift-Triggered Model Training Pipeline** | `.github/workflows/daily_training.yml` | `schedule: cron "43 2 * * *"`; `workflow_call`; `workflow_dispatch` | `ubuntu-latest`, 90 min |
 
 Both use Python 3.10 with `pip` caching keyed on `requirements-ci.txt`, and both set `concurrency` groups (`agentweather-hourly-ingestion`, `agentweather-daily-training`) with `cancel-in-progress: false` — so overlapping scheduled runs queue rather than cancel each other, which matters because both write to the Feature Store.
 
@@ -758,27 +771,23 @@ Steps, in order:
 2. Install `requirements-ci.txt`.
 3. **Validate required secrets** — fail fast if `HOPSWORKS_API_KEY` or `OPENWEATHER_API_KEY` is empty (values masked).
 4. **Wait for active Hopsworks materialisation jobs** — poll `offline_fg_materialization` executions every 20 s for up to 600 s, raising on timeout, to avoid writing while a materialisation is in flight.
-5. **Remove stale generated CSVs** (`weather_data.csv`, `aqi_data.csv`, `uv_data.csv`, `merged_data.csv`) so a partial previous run cannot be mistaken for fresh data.
-6. `fetch_weather.py`, then assert the CSV exists, is non-empty and has `> 0` rows.
-7. `fetch_aqi.py`, then a substantial **AQI schema validation** step (see §7.6).
-8. `fetch_uv.py` with **3 attempts and 15 s / 30 s backoff**, aborting rather than fabricating UV data.
-9. `merge_data.py`, then assert `≥ 24` rows (the minimum for 24-step sequence inference) and verify all 12 required columns.
-10. `upload_to_hopworks.py` — raw and engineered Feature Group upload.
-11. Run the Phase 4 agents with remote feature reads and ledger writes. Data drift compares live features with the versioned Phase 3 training split in `multi_metric_training_data.csv`, which was verified against all 20,865 training rows from `historical_multimetric_features` v1. Refresh the snapshot when the training reference changes.
-12. **Extract `retrain_triggered`** from `shared_state.json`. A detected threshold breach starts the training workflow and opens an assigned GitHub issue linked to the run. The assignee defaults to the repository owner. Set the repository variable `DRIFT_ALERT_ASSIGNEES` to a comma-separated list of assignable GitHub users to change routing.
+5. Run `python ingest_features.py --publish`. A fresh staging directory isolates the batch. Weather, AQI and UV validations run before the shared feature merger and Hopsworks publishing.
+6. Run the four-agent graph with remote history and checkpoint writes. The drift reference is `multi_metric_training_data.csv`, verified against the 20,865 training rows of the historical Feature Store group.
+7. Extract the drift output. On a threshold breach, the workflow requests training and opens an assigned GitHub issue.
 
-The 02:05 UTC schedule requests the daily weather report even if GitHub starts the job late. The remaining hourly triggers request hourly mode. A manual dispatch can select either mode explicitly.
+The 02:23 UTC schedule requests the daily weather report even if GitHub starts the job late. The remaining hourly triggers request hourly mode. A manual dispatch can select either mode explicitly.
 
 ### 7.3 Daily Training Workflow
 
 1. Checkout, Python 3.10, install CI dependencies.
 2. Validate `HOPSWORKS_API_KEY`.
 3. Wait for active Hopsworks materialisation jobs (same guard).
-4. **Record the training-run start epoch** to `.phase5_training_start_epoch` — later used as a freshness gate so the promotion evaluator cannot grade stale artifacts.
-5. **Train & evaluate AQI models from the Feature Store:** `baseline_model.py`, `random_forest_model.py`, `sarimax_model.py`, `lstm_model.py`, `compare_validations.py`, `final_test_evaluation.py`.
-6. **Train & evaluate multi-metric models:** `train_multimetric_rf.py`, `train_weather_sarimax.py`, `train_multimetric_lstm.py`, `evaluate_rain_classifier_candidate.py`.
-7. **Run the validation gate and publish qualifying models:** `phase5_promote_models.py --run-start-epoch-file .phase5_training_start_epoch --apply-registry-writes`. A compatible candidate must beat both the serving incumbent and the naive baseline. The workflow downloads and verifies the registered artifacts before adding the approval tag that allows the Forecast Agent to serve the new version.
-8. **Upload artifacts** — 12 validation/promotion reports via `actions/upload-artifact@v4` with `if-no-files-found: error`.
+4. Run and upload the full historical EDA before the training scripts. The artifact includes the summary and ten plots.
+5. **Record the training-run start epoch** to `.phase5_training_start_epoch` — later used as a freshness gate so the promotion evaluator cannot grade stale artifacts.
+6. **Train & evaluate AQI models from the Feature Store:** `baseline_model.py`, `random_forest_model.py`, `sarimax_model.py`, `lstm_model.py`, `compare_validations.py`, `final_test_evaluation.py`.
+7. **Train & evaluate multi-metric models:** `train_multimetric_rf.py`, `train_weather_sarimax.py`, `train_multimetric_lstm.py`, `evaluate_rain_classifier_candidate.py`.
+8. **Run the validation gate and publish qualifying models:** `phase5_promote_models.py --run-start-epoch-file .phase5_training_start_epoch --apply-registry-writes`. A compatible candidate must beat both the serving incumbent and the naive baseline. The workflow verifies the downloaded artifacts. The Forecast Agent requires the recorded validation decision and matching SHA-256 hashes before serving a new version.
+9. **Upload artifacts** — 12 validation/promotion reports via `actions/upload-artifact@v4` with `if-no-files-found: error`.
 
 Training reads from the Feature Store, not from committed CSVs: every training script calls `load_aqi_training_data()` / `load_multimetric_training_data()` in `feature_store_data.py`, which fetches `historical_aqi_features` v1 / `historical_multimetric_features` v1, validates the canonical column list, checks for duplicate and non-monotonic timestamps, asserts the expected row counts (`26,112` total → `20,865` train / `24` purged / `5,223` test) and returns the chronological split. A schema or row-count regression therefore fails the pipeline rather than silently retraining on wrong data.
 
@@ -796,7 +805,7 @@ The Drift Agent sets `retrain_triggered` in shared state; the hourly workflow li
 
 ### 7.5 Model Evaluation and Promotion Decisions
 
-`phase5_promote_models.py` holds an `ACTIVE_CHAMPION_CONTRACT` mapping each metric to its pinned registry model, version, compatible family, framework, current status, evaluation metric and direction — matching `forecast_agent.py` and `promotion_review.json`. For each metric it calls `should_promote(candidate, incumbent, baseline, direction)` and emits one of:
+`model_registry_champions.py` defines the initial serving versions, compatible model families, evaluation metrics and score directions. Training and inference use the same registry approval policy. For each metric it calls `should_promote(candidate, incumbent, baseline, direction)` and emits one of:
 
 | Decision code | Meaning |
 |---|---|
@@ -806,9 +815,7 @@ The Drift Agent sets `retrain_triggered` in shared state; the hourly workflow li
 | `CROSS_FAMILY_WINNER_REQUIRES_FORECAST_AGENT_ADAPTER` | Candidate qualified but is a different family from the pinned one; registry write skipped to avoid creating an unmapped model |
 | `REJECTED_STALE_OR_MISSING_ARTIFACTS` | Training outputs older than the recorded run-start epoch, or absent |
 
-**Promotion status — stated without overclaiming.** `--apply-registry-writes` is **not** passed in `daily_training.yml`, so the workflow runs in `mode: "decision_only_no_registry_writes"`. The script's own `activation_limitation` field records that because the Forecast Agent uses hardcoded `(model_name, version)` pins, *"a newly registered Hopsworks Model Registry version (e.g. v3) cannot automatically become active at inference time without a manual version-pin update"*, and that *"Production Model Registry writes therefore remain disabled by default."*
-
-**No repository evidence confirms that automatic model promotion has occurred.** Specifically: `multimetric_results/phase5_promotion_report.json` — the output path of the promotion evaluator — **is not present in the repository**, so no committed promotion run exists to inspect. `phase3_status.json` states *"no automatic registry mutation executed"*, and every entry in `promotion_review.json` is `EXISTING_CHAMPION` or `RETAIN_BASELINE` with `should_promote_by_* : false`. The promotion machinery is implemented and tested in decision-only mode; **automatic promotion to production has not been demonstrated and is deliberately disabled.**
+**Production gate verification.** Live training approved AQI LSTM v3 with validation RMSE 17.4073, compared with 17.6329 for the previous champion and 25.7781 for persistence. The first smoke run registered v2 but could not attach an approval tag because the Hopsworks tag schema was unavailable. The corrected path stores validation evidence and artifact hashes with the registered model and verified v3 in the live registry. [Successful training and promotion](https://github.com/anwarkhushk/AgentWeather/actions/runs/49527643077) · [Earlier activation failure](https://github.com/anwarkhushk/AgentWeather/actions/runs/49526233476)
 
 ### 7.6 GitHub Secrets and Configuration
 
@@ -843,31 +850,31 @@ Reliability is handled by explicit, named mechanisms rather than by hoping steps
 
 ## 8. Phase 6 — Exploratory Data Analysis
 
-Source: [`phase6/eda/run_eda.py`](eda/run_eda.py) → [`phase6/eda/EDA_REPORT.md`](eda/EDA_REPORT.md) and [`phase6/eda/eda_summary.json`](eda/eda_summary.json). All six CSVs were read **strictly read-only**; no dataset was altered, no missing value silently imputed, no outlier silently removed.
+Source: [`phase6/eda/run_eda.py`](phase6/eda/run_eda.py) → [`phase6/eda/EDA_REPORT.md`](phase6/eda/EDA_REPORT.md) and [`phase6/eda/eda_summary.json`](phase6/eda/eda_summary.json). All six CSVs were read **strictly read-only**; no dataset was altered, no missing value silently imputed, no outlier silently removed.
 
 ### 8.1 Dataset Sizes and Time Coverage
 
 | Dataset | Rows | Cols | Timestamp Range | Dup. Rows / Timestamps | Missing Hourly Slots | Missing Cells |
 |---|---:|---:|---|---:|---:|---:|
-| [`historical_aqi.csv`](../historical_aqi.csv) | 26,304 | 4 | `2023-01-01 00:00` → `2025-12-31 23:00` | 0 / 0 | 0 | 0 |
-| [`historical_weather.csv`](../historical_weather.csv) | 26,304 | 7 | `2023-01-01 00:00` → `2025-12-31 23:00` | 0 / 0 | 0 | 0 |
-| [`historical_auxiliary_data.csv`](../historical_auxiliary_data.csv) | 26,304 | 3 | `2023-01-01 00:00` → `2025-12-31 23:00` | 0 / 0 | 0 | **11,602** |
-| [`historical_featured_data.csv`](../historical_featured_data.csv) | 26,112 | 30 | `2023-01-08 00:00` → `2025-12-30 23:00` | 0 / 0 | 0 | 0 |
-| [`multi_metric_training_data.csv`](../multi_metric_training_data.csv) | 20,865 | 21 | `2023-01-08 00:00` → `2025-05-26 08:00` | 0 / 0 | 0 | 0 |
-| [`multi_metric_testing_data.csv`](../multi_metric_testing_data.csv) | 5,223 | 21 | `2025-05-27 09:00` → `2025-12-30 23:00` | 0 / 0 | 0 | 0 |
+| [`historical_aqi.csv`](historical_aqi.csv) | 26,304 | 4 | `2023-01-01 00:00` → `2025-12-31 23:00` | 0 / 0 | 0 | 0 |
+| [`historical_weather.csv`](historical_weather.csv) | 26,304 | 7 | `2023-01-01 00:00` → `2025-12-31 23:00` | 0 / 0 | 0 | 0 |
+| [`historical_auxiliary_data.csv`](historical_auxiliary_data.csv) | 26,304 | 3 | `2023-01-01 00:00` → `2025-12-31 23:00` | 0 / 0 | 0 | **11,602** |
+| [`historical_featured_data.csv`](historical_featured_data.csv) | 26,112 | 30 | `2023-01-08 00:00` → `2025-12-30 23:00` | 0 / 0 | 0 | 0 |
+| [`multi_metric_training_data.csv`](multi_metric_training_data.csv) | 20,865 | 21 | `2023-01-08 00:00` → `2025-05-26 08:00` | 0 / 0 | 0 | 0 |
+| [`multi_metric_testing_data.csv`](multi_metric_testing_data.csv) | 5,223 | 21 | `2025-05-27 09:00` → `2025-12-30 23:00` | 0 / 0 | 0 | 0 |
 
 All six have strictly monotonic 1-hour increments and zero invalid timestamps.
 
 ### 8.2 Missing-Value Patterns
 
-![Missing values overview](eda/plots/01_missing_values_overview.png)
+![Missing values overview](phase6/eda/plots/01_missing_values_overview.png)
 
 Five of six datasets are 100% complete. The single gap is `historical_auxiliary_data.csv::precipitation_probability`: **11,602 nulls (44.11%)** of 26,304 rows, with `14,702` non-null. The structure is a **leading archive gap**, not random loss: `11,534` contiguous leading hours are null before the field begins at `2024-04-25 14:00`, plus `68` further nulls through `2024-12-06 19:00`, complete thereafter. §4.7 covers the modelling response; `uv_index` in the same file is complete and is used.
 
 ### 8.3 Distributions, Descriptive Statistics and Outliers
 
-![Distributions](eda/plots/02_distributions_histograms.png)
-![Boxplots and outliers](eda/plots/03_boxplots_outliers.png)
+![Distributions](phase6/eda/plots/02_distributions_histograms.png)
+![Boxplots and outliers](phase6/eda/plots/03_boxplots_outliers.png)
 
 Two independent methods were applied **without removing anything**: Tukey's `1.5 × IQR` rule, and the Iglewicz–Hoaglin modified z-score (`|M_i| > 3.5`). Where more than 50% of values are exactly zero the MAD is 0, so the modified z-score is undefined (`N/A`) and Tukey's `IQR = 0` flags every non-zero value — reported as such rather than hidden.
 
@@ -890,9 +897,9 @@ Two independent methods were applied **without removing anything**: Tukey's `1.5
 
 ### 8.4 Temporal and Seasonal Behaviour
 
-![Air-quality time series](eda/plots/04_timeseries_air_quality.png)
-![Core weather time series](eda/plots/05_timeseries_weather_core.png)
-![Precipitation, UV and rain probability](eda/plots/06_timeseries_precip_uv_rainprob.png)
+![Air-quality time series](phase6/eda/plots/04_timeseries_air_quality.png)
+![Core weather time series](phase6/eda/plots/05_timeseries_weather_core.png)
+![Precipitation, UV and rain probability](phase6/eda/plots/06_timeseries_precip_uv_rainprob.png)
 
 - **AQI** peaks in winter (monthly means `121.7` Jan, `110.9` Nov, `106.0` Dec) and is lowest May–Sep (`71.3`–`86.3`). PM2.5 tracks it closely (Jan `45.5` vs May `20.0 µg/m³`).
 - **PM10 diverges from PM2.5**: its highest monthly mean is **July** (`94.4 µg/m³`) alongside elevated winter levels (`68.4` Jan) — consistent with coarse mineral dust in summer, a genuinely different source process from winter fine-particle accumulation.
@@ -904,13 +911,13 @@ Two independent methods were applied **without removing anything**: Tukey's `1.5
 
 ### 8.5 Diurnal Patterns
 
-![Seasonal and diurnal patterns](eda/plots/07_seasonal_diurnal_patterns.png)
+![Seasonal and diurnal patterns](phase6/eda/plots/07_seasonal_diurnal_patterns.png)
 
 24-hour cycles are plotted for AQI, PM2.5, temperature, humidity, rain frequency, UV index and wind speed. UV shows a sharp midday peak with a seasonal maximum in May (`2.25` 24-h mean) versus December (`1.15`); humidity and UV are inversely coupled within the day (`r = −0.4411`, `ρ = −0.5164`). These cycles are why the models carry `hour_sin`/`hour_cos` and `month_sin`/`month_cos` rather than raw integers.
 
 ### 8.6 Wind-Direction Circular Analysis
 
-![Circular wind roses](eda/plots/08_wind_direction_circular_rose.png)
+![Circular wind roses](phase6/eda/plots/08_wind_direction_circular_rose.png)
 
 Because `1°` and `360°` are `1°` apart rather than `359°`, linear means and boxplots are invalid. Circular statistics were used instead: `θ̄ = atan2(mean sin θ, mean cos θ) mod 360°`, mean resultant length `R̄ = √(mean sin θ² + mean cos θ²)`, and circular standard deviation `s₀ = √(−2 ln R̄)`.
 
@@ -924,7 +931,7 @@ This is the single most important structural finding for modelling wind directio
 
 ### 8.7 Correlations (Training Split Only)
 
-![Correlation heatmaps](eda/plots/09_correlation_heatmap.png)
+![Correlation heatmaps](phase6/eda/plots/09_correlation_heatmap.png)
 
 Pearson and Spearman correlations were computed **exclusively on the 20,865 training rows**, excluding all `target_*_24h` columns, with wind direction encoded as sin/cos — specifically to prevent test-set leakage into feature-selection reasoning.
 
@@ -948,7 +955,7 @@ Note also the strong collinearity cluster (`us_aqi` / `pm2_5` / `pm10` / `aqi_ro
 
 ### 8.8 Train/Test Integrity
 
-![Train/test split integrity](eda/plots/10_train_test_split_integrity.png)
+![Train/test split integrity](phase6/eda/plots/10_train_test_split_integrity.png)
 
 | Check | Result |
 |---|---|
@@ -971,11 +978,11 @@ The EDA keeps the two strictly apart. **Observations at time `t`**: `us_aqi`, `p
 
 ## 9. Phase 6 — Model Explainability
 
-Source: [`phase6/explainability/run_explainability.py`](explainability/run_explainability.py) → [`EXPLAINABILITY_REPORT.md`](explainability/EXPLAINABILITY_REPORT.md), [`explainability_summary.json`](explainability/explainability_summary.json), 9 plots and 10 tables.
+Source: [`phase6/explainability/run_explainability.py`](phase6/explainability/run_explainability.py) → [`EXPLAINABILITY_REPORT.md`](phase6/explainability/EXPLAINABILITY_REPORT.md), [`explainability_summary.json`](phase6/explainability/explainability_summary.json), 9 plots and 10 tables.
 
 Every explanation was produced **read-only** from existing Phase 1–5 artifacts with zero retraining, zero artifact modification and zero new package installations, using the already-installed `tensorflow 2.21.0`, `keras 3.12.4`, `scikit-learn 1.7.2`, `statsmodels 0.15.0`, `numpy`, `pandas` and `matplotlib 3.10.9`.
 
-![Model selection and explainability overview](explainability/plots/01_model_selection_explainability_overview.png)
+![Model selection and explainability overview](phase6/explainability/plots/01_model_selection_explainability_overview.png)
 
 ### 9.1 Method Chosen per Model, and Why
 
@@ -1010,10 +1017,10 @@ Every local artifact also matched its `registry_artifacts/` copy **byte-for-byte
 
 ### 9.3 AQI LSTM — Integrated Gradients
 
-![AQI LSTM global and temporal](explainability/plots/02_aqi_lstm_global_and_temporal.png)
-![AQI LSTM local explanations](explainability/plots/03_aqi_lstm_local_explanations.png)
+![AQI LSTM global and temporal](phase6/explainability/plots/02_aqi_lstm_global_and_temporal.png)
+![AQI LSTM local explanations](phase6/explainability/plots/03_aqi_lstm_local_explanations.png)
 
-Tables: [`global_importance_aqi_lstm.csv`](explainability/tables/global_importance_aqi_lstm.csv), [`lstm_temporal_lag_aqi.csv`](explainability/tables/lstm_temporal_lag_aqi.csv).
+Tables: [`global_importance_aqi_lstm.csv`](phase6/explainability/tables/global_importance_aqi_lstm.csv), [`lstm_temporal_lag_aqi.csv`](phase6/explainability/tables/lstm_temporal_lag_aqi.csv).
 
 **Global importance** (`N=1,500` grouped trajectory permutation, 5 repeats; `N=250` IG):
 
@@ -1030,10 +1037,10 @@ Tables: [`global_importance_aqi_lstm.csv`](explainability/tables/global_importan
 
 ### 9.4 Temperature and Humidity SARIMAX — Exact Linear Contributions
 
-![SARIMAX global](explainability/plots/04_sarimax_temperature_humidity_global.png)
-![SARIMAX local waterfalls](explainability/plots/05_sarimax_local_waterfalls.png)
+![SARIMAX global](phase6/explainability/plots/04_sarimax_temperature_humidity_global.png)
+![SARIMAX local waterfalls](phase6/explainability/plots/05_sarimax_local_waterfalls.png)
 
-Tables: [`global_importance_temperature_sarimax.csv`](explainability/tables/global_importance_temperature_sarimax.csv), [`global_importance_humidity_sarimax.csv`](explainability/tables/global_importance_humidity_sarimax.csv).
+Tables: [`global_importance_temperature_sarimax.csv`](phase6/explainability/tables/global_importance_temperature_sarimax.csv), [`global_importance_humidity_sarimax.csv`](phase6/explainability/tables/global_importance_humidity_sarimax.csv).
 
 Because both artifacts are `order=(0,0,0)`, `seasonal_order=(0,0,0,0)`, `trend="c"` over 12 standardised exogenous features, **every prediction decomposes exactly** — no approximation, no sampling:
 
@@ -1051,9 +1058,9 @@ where `φ₀` equals the training mean (`26.36 °C` for temperature; `65.56%` fo
 
 ### 9.5 Rain Probability Random Forest — Saabas Tree-Path Attribution
 
-![Rain RF global and local](explainability/plots/06_rain_rf_global_and_local.png)
+![Rain RF global and local](phase6/explainability/plots/06_rain_rf_global_and_local.png)
 
-Table: [`global_importance_rain_probability_rf.csv`](explainability/tables/global_importance_rain_probability_rf.csv).
+Table: [`global_importance_rain_probability_rf.csv`](phase6/explainability/tables/global_importance_rain_probability_rf.csv).
 
 > **Method labelling — stated explicitly.** Local and global path decompositions use **Saabas tree-path attribution** across all `150` trees (max completeness error `4.44e-16`). This is an **exact single-path additive decomposition and NOT exact coalition-averaged TreeSHAP.** The two can rank correlated features differently when splits on correlated variables appear at different tree depths, which is precisely why Saabas is paired with PR-AUC permutation importance here rather than reported alone.
 
@@ -1069,10 +1076,10 @@ The two rankings disagree on the top feature (`wind_direction_cos` vs `pressure_
 
 ### 9.6 Wind Direction LSTM — Integrated Gradients and Circular Sensitivity
 
-![Wind-direction LSTM global and temporal](explainability/plots/07_wind_direction_lstm_global_and_temporal.png)
-![Wind-direction LSTM local explanations](explainability/plots/08_wind_direction_lstm_local_explanations.png)
+![Wind-direction LSTM global and temporal](phase6/explainability/plots/07_wind_direction_lstm_global_and_temporal.png)
+![Wind-direction LSTM local explanations](phase6/explainability/plots/08_wind_direction_lstm_local_explanations.png)
 
-Tables: [`global_importance_wind_direction_lstm.csv`](explainability/tables/global_importance_wind_direction_lstm.csv), [`lstm_temporal_lag_wind_direction.csv`](explainability/tables/lstm_temporal_lag_wind_direction.csv).
+Tables: [`global_importance_wind_direction_lstm.csv`](phase6/explainability/tables/global_importance_wind_direction_lstm.csv), [`lstm_temporal_lag_wind_direction.csv`](phase6/explainability/tables/lstm_temporal_lag_wind_direction.csv).
 
 Two complementary measures were used (`N=1,200` grouped trajectory permutation, 5 repeats; global IG `N=200`), and they deliberately answer different questions — **accuracy degradation** versus **model sensitivity**:
 
@@ -1089,9 +1096,9 @@ Two complementary measures were used (`N=1,200` grouped trajectory permutation, 
 
 ### 9.7 Naive Persistence — Exact Identity Attribution
 
-![Naive persistence baselines](explainability/plots/09_naive_persistence_baselines.png)
+![Naive persistence baselines](phase6/explainability/plots/09_naive_persistence_baselines.png)
 
-Table: [`naive_baseline_transparency.csv`](explainability/tables/naive_baseline_transparency.csv).
+Table: [`naive_baseline_transparency.csv`](phase6/explainability/tables/naive_baseline_transparency.csv).
 
 The three baseline sub-targets were **not** left unexplained. The forecast function `ŷ(t+24h) = max(0, x(t))` assigns **100.0% attribution to the single lag-0 observation `x(t)`** and **0.0% to every other feature and earlier lag**, with completeness error exactly `0.0`.
 
@@ -1128,7 +1135,7 @@ Phase 3's aligned comparison drops the first 23 test rows so that all four famil
 
 ## 10. Phase 6 — Monitoring and Analytics Dashboard
 
-Source: [`phase6/dashboard/`](dashboard/) — see [`dashboard/README.md`](dashboard/README.md).
+Source: [`phase6/dashboard/`](phase6/dashboard/) — see [`dashboard/README.md`](phase6/dashboard/README.md).
 
 ### 10.1 Technology Stack
 
@@ -1219,7 +1226,7 @@ Credentials are optional for local fallback mode; configure Hopsworks credential
 
 ### 10.8 Public Deployment — Streamlit Community Cloud
 
-The dashboard was deployed from the GitHub repository to **Streamlit Community Cloud** at https://agentweather.streamlit.app/. The subsequent live-observation fix was pushed to `main` in commit `491fc57d`. The latest cloud redeployment has not been independently verified in this report revision.
+The Streamlit Community Cloud deployment was opened on 15 December 2026 PKT. Overview, Forecast Analytics, Agent Activity, EDA, Explainability and Drift Monitoring rendered. The dashboard showed the same Hopsworks run as Actions, `run_20261214T190233Z_21ef4724`, with a +24h target of 15 December at 23:00 PKT. [Public dashboard](https://agentweather.streamlit.app/)
 
 Deployment configuration:
 
@@ -1238,7 +1245,7 @@ Deployment configuration:
 2. **Hourly weather-report behaviour** — on skipped hourly runs it surfaces the last recorded bulletin with a provenance label rather than generating one.
 3. **Wind-speed unit difference is labelled, not corrected** — live `m/s` (mean `3.74`) versus historical `km/h` (test mean `11.08`) are explicitly labelled on all views and noted in Drift Monitoring and Explainability.
 4. **Rain-probability attribution method** is Saabas tree-path, not TreeSHAP, and is labelled as such in the UI.
-5. **Data freshness differs by source** — remote observations depend on the latest available Feature Group records; operational logs and CSV fallback remain bounded by repository contents.
+5. **Data freshness differs by source.** In active sessions, live views refresh approximately every two minutes and show the most recently published Hopsworks records. The archive, precomputed explanations and local CSV fallback are snapshots.
 
 ---
 
@@ -1311,7 +1318,7 @@ Latest recorded forecast set (`feature_timestamp 2026-11-25T23:00`, `target_time
 
 ### 11.4 (C) Alert Quality — Not Measurable from This Sample
 
-**Zero alerts were triggered across all recorded runs** (`alerts: []`). The forecast values sit below every configured threshold: AQI `85.92 < 101`; temperature `24.67 °C` (between `10` and `35`); precipitation `0.0 < 2.5 mm`; rain probability `0.0065 < 0.15`; humidity `64.57%` (between `20%` and `85%`); UV `0.0 < 6`; wind speed `3.77 < 10.8 m/s`; wind direction `339.5°` outside the `0°–75°` dust sector.
+**Zero alerts were triggered in the eight November local runs** (`alerts: []`). The December live run recorded three AQI advisories, one per audience (§11.9). The forecast values sit below every configured threshold: AQI `85.92 < 101`; temperature `24.67 °C` (between `10` and `35`); precipitation `0.0 < 2.5 mm`; rain probability `0.0065 < 0.15`; humidity `64.57%` (between `20%` and `85%`); UV `0.0 < 6`; wind speed `3.77 < 10.8 m/s`; wind direction `339.5°` outside the `0°–75°` dust sector.
 
 **Therefore no alert precision, recall, accuracy or false-alarm rate can be computed, and none is reported.** The alert logic is deterministic rule evaluation verified by unit test 03 (thresholds and the three audiences), but its **real-world alerting quality is unmeasured**. Evaluating it would require an operating period containing actual hazard events.
 
@@ -1370,18 +1377,34 @@ Three distinct fallback mechanisms are evidenced in the implementation and logs:
 2. **Feature source** — remote Hopsworks `weather_features` v2 or local `merged_data.csv`, with `feature_source` recorded. In remote mode, **model artifacts deliberately do not fall back locally** (test 08) so a registry failure cannot silently serve a stale model.
 3. **Shared-state restoration** — `shared_state.json` → local ledger reconstruction → remote `forecast_ledger` v1 reconstruction (test 11), which is what makes stateless CI runners viable.
 
-### 11.8 (D) Unmeasured Capabilities and Design Intentions
+### 11.8 Evidence limits
 
-These are implemented but **not quantified anywhere in the repository**. No figures are invented for them:
+The November local sample is retained in §§11.3–11.7. The later live observations below establish delivery of forecasts, alert output, the bulletin fallback and Hopsworks logs. Alert precision and recall, drift-detection effectiveness, sustained online accuracy and uptime remain unmeasured. [Final submission checklist](SUBMISSION_CHECKLIST.md)
 
-- **Alert precision / recall / accuracy / false-alarm rate** — no alert has ever triggered (§11.4).
-- **Model drift ratios and drift-detection effectiveness** — all 64 checks are `insufficient_observations` (§11.5). The *effectiveness* of the data-drift rule is unmeasured, and §11.5 gives direct evidence it is too conservative.
-- **Live LLM reliability, latency and output quality** — 0 successful calls (§11.6).
-- **Drift-triggered retraining end-to-end** — `retrain_triggered` has never been `true`, so the `workflow_call` path from `hourly_ingestion.yml` to `daily_training.yml` has not been observed firing.
-- **Automatic model promotion** — runs in decision-only mode; `phase5_promotion_report.json` is absent from the repository (§7.5).
-- **GitHub Actions production reliability** — no workflow run logs, run counts or success rates are committed, so no uptime or success-rate figure can be given.
-- **Remote Hopsworks log Feature Groups** (`forecast_ledger` v1, `agent_call_log` v1, `drift_log` v1) — gated off by default; no remote-write evidence exists.
-- **Forecast skill over a sustained operating period** — the 8 recorded runs share one `feature_timestamp` (§11.3), so no online forecast-accuracy measurement exists. All accuracy figures in this report are **offline** (§11.1).
+### 11.9 Live operational verification, 15 December 2026 PKT
+
+| Check | Result |
+| --- | --- |
+| Hourly ingest and forecast | The workflow succeeded. Hopsworks UV and engineered-feature materialization each recovered after one retry. All four LangGraph agents succeeded. The run read 88 prior forecast records from Hopsworks. [Hourly run](https://github.com/anwarkhushk/AgentWeather/actions/runs/49364975225) |
+| Bulletin and alerts | The deployed app showed a bulletin for 15 December at 23:00 PKT. Agent Activity displayed three AQI advisories and six logged fallback or failed calls. The latest bulletin used deterministic fallback. [Dashboard](https://agentweather.streamlit.app/) |
+| Remote drift checks | The app displayed nine data-drift and eight model-drift checks for the same run. Seven outputs matched two actuals each, below the three required for a model-drift score. UV lacked verified ground actuals. No threshold breach occurred. GitHub therefore skipped the team issue and extra training jobs. [Hourly run](https://github.com/anwarkhushk/AgentWeather/actions/runs/49364975225) |
+| Training and promotion | The live gate made eight decisions and retained all incumbents or persistence baselines. The validation artifact was uploaded. [Training run](https://github.com/anwarkhushk/AgentWeather/actions/runs/49364597148) |
+| Local verification | All 18 agent tests passed. Separate fixture checks verified 24 hazard messages across eight forecast outputs and three audiences, continuous historical timestamps, no overlap across the purged split, and RMSE, MAE and R² coverage. |
+
+
+### 11.10 Follow-up verification, 15 December 2026 PKT
+
+| Check | Result |
+| --- | --- |
+| Shared historical and live pipeline | The provider-backed date-range run returned 96 aligned rows, 72 supervised rows and 24 forecast-only rows. The full archive replay produced 26,304 aligned hours. [Ingestion entry point](ingest_features.py) |
+| Raw tables | A fresh Feature Query Service session read a sample from each of `raw_aqi` v2, `raw_weather` v2 and `raw_uv` v1. The hourly Actions logs verify the uploads. [Hourly run](https://github.com/anwarkhushk/AgentWeather/actions/runs/49526227375) |
+| Complete state persistence | The hourly smoke run saved `run_20261215T112102Z_033de479` in `forecast_ledger_state` v1. A fresh process restored eight forecasts, 213 live feature rows, drift events and agent statuses from Hopsworks. A second Actions runner restored that checkpoint and wrote `run_20261215T114224Z_e570240f`. [Checkpoint write run](https://github.com/anwarkhushk/AgentWeather/actions/runs/49526227375) · [Clean-runner restore](https://github.com/anwarkhushk/AgentWeather/actions/runs/49530167687) |
+| Duplicate alert handling | Regression tests verified that a continuing same-severity hazard remains active without another hourly bulletin. A changed severity or a recurrence after clearing triggers a new bulletin. The smoke run recorded zero active advisories and skipped the non-daily bulletin. [Hourly smoke run](https://github.com/anwarkhushk/AgentWeather/actions/runs/49526227375) |
+| Pre-training EDA and promotion | The live training run uploaded the EDA summary and ten plots before model fitting. AQI LSTM v3 qualified and the final registry artifacts passed hash verification. [Training run and artifacts](https://github.com/anwarkhushk/AgentWeather/actions/runs/49527643077) |
+| Dashboard | Streamlit displayed run `run_20261215T112102Z_033de479`, a forecast target of 16 December 16:00 PKT, zero active alerts and Hopsworks Forecast Ledger as the model-drift history source. The same browser session then picked up a later forecast run without a reload or manual data refresh. Forecast Analytics identified the serving model as AQI LSTM v3 and showed 93.2 US AQI for that target. The most recent recorded bulletin retained its original date and source. [Public Streamlit dashboard](https://agentweather.streamlit.app/) |
+| Latest drift result | The second hourly run used 112 remote forecast ledger rows. Six outputs matched two actuals each, AQI v3 matched zero, and model drift remained unscored. UV still lacks an independent ground observation. No threshold breach occurred, so the drift issue and extra training jobs were skipped. [Latest hourly run](https://github.com/anwarkhushk/AgentWeather/actions/runs/49530167687) |
+| GitHub scheduling | Both GitHub workflows are active. The hourly schedule runs at minute 23, with the daily bulletin at 07:23 PKT and daily training at 07:43 PKT. As of 15 December 16:51 PKT, GitHub had yet to record a native schedule event for the tested revision. Earlier scheduled results and post-fix manual results are listed above. [Actions history](https://github.com/anwarkhushk/AgentWeather/actions) |
+| Regression suite | All 22 tests passed, including archive labels, full checkpoint restore, alert transitions and model artifact integrity. |
 
 ---
 
@@ -1515,23 +1538,14 @@ The two halves of this section are kept strictly apart. **§13.1 describes what 
 
 **Agents, MLOps and monitoring**
 
-21. **The data-drift rule is too conservative to catch a unit-scale error.** 48 of 72 checks exceeded `KS ≥ 0.35` at `p ≈ 0`, including `wind_speed_10m` at `KS = 0.9356`, yet **0 drift events were flagged**, because the conjunctive rule also requires `z ≥ 2.5` and the maximum observed z-shift was `1.6028`.
-22. **No model-drift measurement exists.** All 64 checks are `insufficient_observations` with `matched_observations: 0`.
-23. **No successful live LLM call is recorded.** All 4 invocations returned `FAILED_FALLBACK_USED` (`GROQ_API_KEY` not configured). LLM reliability, latency and quality are unmeasured.
-24. **Alert quality is unmeasured.** Zero alerts triggered across all recorded runs, so no precision, recall or false-alarm rate can be computed.
-25. **Automatic model promotion is disabled and undemonstrated.** `daily_training.yml` omits `--apply-registry-writes`, so promotion runs in `decision_only_no_registry_writes` mode, and `multimetric_results/phase5_promotion_report.json` is **absent from the repository**.
-26. **Newly registered versions cannot auto-activate.** `forecast_agent.py` hardcodes `(model_name, version)` pins; `activation_requires_phase4_pin_update` is `True` for every metric.
-27. **Remote log Feature Groups are gated off by default** (`forecast_ledger` v1, `agent_call_log` v1, `drift_log` v1), pending approval.
-28. **The operational sample is tiny and not independent.** 8 runs over ~22 hours, **all sharing one `feature_timestamp`** and therefore producing identical forecasts. No uptime, reliability or online-accuracy claim is supportable.
-29. **Drift-triggered retraining has never fired** — `retrain_triggered` has always been `false`, so the `workflow_call` path is unexercised in practice.
-30. **Alert thresholds are fixed configuration**, not learned or locally calibrated.
-
-**Dashboard and deployment**
-
-31. **Deployment verification pending.** A public dashboard exists, but the latest cloud redeployment and remote connectivity have not been independently verified for this revision.
-32. **No screenshots exist** in the repository.
-33. **Read-only monitoring** — it cannot trigger inference, drift checks or retraining; operational logs remain bounded by committed artifacts.
-34. **Single-city, single-location scope** — Karachi only.
+21. **Drift effectiveness remains unmeasured.** The November sample included a wind-speed unit mismatch. The current live path compares wind in aligned units. The latest model-drift check had two matched actuals per applicable metric, below the three required for scoring.
+22. **Groq remains unverified live.** The deterministic bulletin fallback is verified.
+23. **Alert accuracy is unmeasured.** Live output included AQI advisories. There is no paired ground-truth hazard audit for precision, recall or false alarms.
+24. **Promotion has been verified for AQI LSTM v3.** Cross-family candidates still require compatible inference adapters, and the Phase 6 AQI attributions describe the Phase 3 artifact.
+25. **Drift notification and extra training have no live positive example in the audited runs.** The workflow branches are configured and the latest production run skipped both after recording no drift.
+26. **Sustained scheduled cadence and uptime remain unmeasured.** Current manual live runs passed. Earlier scheduled runs include both passes and failures.
+27. **Remote state and repeated hazards.** The linked Forecast Ledger checkpoint persists each complete run. A sustained same-severity hazard remains visible as active while hourly news generation waits for a new alert.
+28. **The public dashboard was verified.** It reads Hopsworks when available and shows fallback or unavailable data when needed. It is scoped to Karachi.
 
 ### 13.2 Recommended Future Improvements (Not Implemented)
 
@@ -1560,17 +1574,17 @@ The two halves of this section are kept strictly apart. **§13.1 describes what 
 
 **Priority 4 — MLOps maturity**
 
-13. **Enable gated automatic promotion** — resolve version pinning (read the champion version from a registry-backed config instead of hardcoding it), then run `phase5_promote_models.py --apply-registry-writes` behind a manual approval gate, and **commit `phase5_promotion_report.json`** as auditable evidence.
-14. **Enable remote log Feature Groups** so forecast, call and drift logs are queryable centrally.
+13. **Extend gated promotion to more model families** as compatible inference adapters and validation evidence become available.
+14. **Track remote logging availability** once a sustained schedule history is available.
 15. **Operate long enough to actually measure what is currently unmeasured** — online forecast accuracy against realised actuals, model-drift ratios, alert precision and recall over a period containing real hazard events, and live LLM success rate and latency.
 16. **Configure `GROQ_API_KEY`** and record genuine LLM call metrics.
 17. **Add data-quality unit tests to CI** for schema, ranges, monotonicity and class balance.
 
 **Priority 5 — delivery and housekeeping**
 
-18. **Verify the latest deployed dashboard**, confirm live observation sourcing, and capture screenshots.
+18. **Capture dated dashboard screenshots** alongside the live link.
 19. **Replace root `requirements.txt`** with a real project manifest (or delete it in favour of `requirements-ci.txt`).
-20. **Add a root `README.md`** with architecture, setup and run instructions.
+20. **Keep the setup and evidence links current** as workflow and model revisions change.
 21. **Update `.env.example`** — remove `AQICN_TOKEN`, add `GROQ_API_KEY`.
 22. **Harmonise Feature Group primary keys** across the live and historical paths.
 23. **Add alert delivery channels** (email, SMS, push, web) — currently alerts are generated and logged but never delivered to an end user.
@@ -1579,7 +1593,7 @@ The two halves of this section are kept strictly apart. **§13.1 describes what 
 
 ## 14. Conclusion
 
-AgentWeather set out to build an end-to-end automated system that forecasts six weather and air-quality metrics for Karachi 24 hours ahead, reasons over those forecasts with agents, automates itself, and explains itself. Measured against the ten objectives in §1.3, the report documents implementation of all ten objectives, with two carrying explicit caveats: automatic model promotion is implemented but deliberately runs in decision-only mode (objective 7), and the dashboard is publicly deployed, but its latest cloud revision has not been independently verified (objective 10).
+AgentWeather set out to build an end-to-end automated system that forecasts six weather and air-quality metrics for Karachi 24 hours ahead, reasons over those forecasts with agents, automates itself, and explains itself. The core forecasting, training and deployed dashboard paths passed live verification. The brief audit identifies the production paths that still need evidence. [Final submission checklist](SUBMISSION_CHECKLIST.md)
 
 **Technical achievements.**
 
@@ -1590,10 +1604,10 @@ AgentWeather set out to build an end-to-end automated system that forecasts six 
 - A **four-agent LangGraph system** with typed shared state, a conditional execution edge, a three-step state-restoration chain for stateless runners, graceful LLM fallback, and **five persistent audit logs** — 64 ledger entries, 136 drift checks, 4 dual-logged LLM calls — covered by **13 unit and integration tests**.
 - **Two GitHub Actions workflows** with fail-fast secret validation, materialisation-job polling, stale-artifact removal, per-step output verification, bounded retry with backoff, strict dtype validation, concurrency control, and a drift-triggered `workflow_call` path.
 - A **ten-plot EDA** that produced findings which directly explain the modelling results — the bimodal winter versus concentrated monsoon wind regime, `93.66%` precipitation zero-inflation with `|r| ≤ 0.10` to everything, and the `1.86%` → `4.98%` rain class shift between train and test.
-- A **numerically verified explainability suite**: machine-precision exact linear decomposition for both SARIMAX models (`≤ 1.42e-14`), machine-precision Saabas attribution (`4.44e-16`), Integrated Gradients within `<0.3%` completeness error, exact identity attribution for all three baselines, and **byte-for-byte MD5 artifact verification** proving the explanations describe the models actually being served.
+- A **numerically verified explainability suite**: machine-precision exact linear decomposition for both SARIMAX models (`≤ 1.42e-14`), machine-precision Saabas attribution (`4.44e-16`), Integrated Gradients within `<0.3%` completeness error, exact identity attribution for all three baselines, and **byte-for-byte MD5 artifact verification** for the Phase 3 artifacts used in the original comparison.
 - A **six-section read-only dashboard** with tiered caching, graceful degradation and explicit zero-versus-unavailable formatting.
 
-**Alignment with the original objectives — and candour about the gaps.** The implementation addresses the stated objectives, but operational effectiveness remains subject to the evidence limitations below. Three sub-targets ship a baseline because the baseline won. Automatic promotion is disabled and the absent `phase5_promotion_report.json` is reported as absent. All four recorded LLM calls failed over to the deterministic template and are reported as `0` successes. Zero alerts fired, so no alert accuracy is claimed. All 64 model-drift checks are `insufficient_observations` and are reported as such. The eight recorded runs share one feature timestamp, so no online accuracy is claimed. Two champions were beaten on test and this is stated plainly rather than hidden. And the wind-speed unit inconsistency — a real defect that the explainability and drift layers both independently surfaced — is documented with its measured effect rather than quietly patched out of the record.
+The latest live verification is recorded in §11.10. The November logs establish an earlier local baseline. Three sub-targets retain persistence based on validation. Published model metrics describe offline results. Scheduled-run evidence, live drift-triggered notification and retraining, and attributions for the promoted AQI model remain open in the checklist.
 
 The strongest outcomes are **temperature** (test R² `0.937`, MAE `0.70 °C`), **UV** (R² `0.936`), **humidity** (R² `0.779`) and **AQI** (R² `0.554` with a `~30%` improvement over persistence). The weakest are **wind speed**, **precipitation amount** and **rain probability**, each with a documented physical reason and a concrete remediation path in §13.2. What exists today is an implemented, auditable forecasting system with scheduled automation and documented operational limitations — which is the right foundation for the improvements that follow.
 
@@ -1617,15 +1631,15 @@ The strongest outcomes are **temperature** (test R² `0.937`, MAE `0.70 °C`), *
 |---|---|
 | **Public dashboard URL** | [AgentWeather dashboard](https://agentweather.streamlit.app/) |
 
-> Public deployment is reported by the project owner; the latest deployed revision has not been independently checked.
+The live deployment and its Hopsworks data sources were checked on 15 December 2026 PKT. See §11.10 for the observed run and forecast target.
 
 ### 15.3 Repository Layout
 
 ```
 AgentWeather/
 ├── .github/workflows/
-│   ├── hourly_ingestion.yml          # cron "5 * * * *" — ingest + Phase 4 agents
-│   └── daily_training.yml            # cron "30 2 * * *" + workflow_call — train/evaluate/review
+│   ├── hourly_ingestion.yml          # hourly at minute 23 — ingest + Phase 4 agents
+│   └── daily_training.yml            # cron "43 2 * * *" + workflow_call — train/evaluate/review
 ├── DATA_HANDDLING.md                 # Phase 1 data-handling documentation
 ├── PHASE4_DOCUMENTATION.md           # Phase 4 agentic layer documentation
 ├── fetch_weather.py / fetch_aqi.py / fetch_uv.py / merge_data.py        # Phase 1 live path
@@ -1797,37 +1811,10 @@ python phase6/explainability/run_explainability.py
 15. **Operational counts** — 8 runs, 64 ledger entries, 136 drift checks, 0 alerts, all sharing one `feature_timestamp` (§11.3).
 16. **Naive test-RMSE reconciliation** between Phase 3 and Phase 6 row alignment, verified directly (§9.9).
 
-## Appendix D — Information That Could Not Be Verified
+## Appendix D — Submission sign-off
 
-The following could **not** be verified from the repository and is therefore **either reported as unavailable or stated as requiring confirmation** — never estimated:
-
-1. **GitHub repository URL** — supplied by the project owner; current repository contents were not independently fetched for this revision.
-2. **Public dashboard URL** — supplied by the project owner; latest deployed revision and live connectivity remain unverified.
-3. **Author, supervisor, institution and submission details** — deliberately not invented, per the task constraints.
-4. **Phase 5 promotion-run evidence** — `multimetric_results/phase5_promotion_report.json` is **absent**. No committed promotion run exists to inspect.
-5. **GitHub Actions execution history** — no workflow run logs, run counts, durations or success rates are committed. **No reliability or uptime figure can be given.**
-6. **Live LLM performance** — 0 successful Groq calls recorded. Reliability, latency and output quality are **unmeasured**.
-7. **Alert precision, recall, accuracy, false-alarm rate** — 0 alerts ever triggered. **Not computable.**
-8. **Model-drift ratios** — all 64 checks are `insufficient_observations`. **No measurement exists.**
-9. **Data-drift detection effectiveness** — no true-positive drift event has occurred; §11.5 gives direct evidence the rule is too conservative, but its true detection rate is unmeasured.
-10. **Online forecast accuracy** — the 8 recorded runs share one `feature_timestamp`, so no realised-versus-forecast comparison exists. All accuracy figures in this report are **offline**.
-11. **Drift-triggered retraining in practice** — `retrain_triggered` has always been `false`; the `workflow_call` path is unexercised.
-12. **Remote Hopsworks log Feature Groups** — gated off by default; no remote-write evidence.
-13. **Current live Hopsworks Feature Group and Model Registry state** — not inspectable without credentials; all Feature Group and model facts in this report come from committed code, metadata and documented verification runs.
-14. **Dashboard screenshots** — none exist in the repository; **none were invented** (§10.9).
-15. **Hopsworks `forecast_ledger` v1 row counts** — only local JSONL line counts are verifiable.
+See the [final submission checklist](SUBMISSION_CHECKLIST.md) for the brief-by-brief review and each open verification item. Public dashboard and Actions evidence is linked in Repository and Deployment and §11.9. The retained November offline figures are historical evidence.
 
 ## Appendix E — Modification Statement
 
-**No source code, dataset, model artifact, workflow or dependency file was modified, added to or deleted from the AgentWeather project in the course of producing or revising this report.**
-
-Specifically:
-
-- All inspection was performed **read-only** on an extracted copy of the uploaded archive.
-- **No** `.py`, `.yml`, `.toml`, `.json`, `.csv`, `.pkl`, `.keras`, `.md` or requirements file in the project was altered.
-- **No** training, retraining, inference, promotion, registry write or Hopsworks operation was executed.
-- **No** `phase4_storage/` log was appended to, truncated or rewritten.
-- **No** EDA, explainability or dashboard artifact was regenerated.
-- The **only** file produced is this report: **`phase6/AGENTWEATHER_FINAL_PROJECT_REPORT.md`**.
-
-Two read-only verification computations were performed in a scratch directory, on in-memory copies of `multi_metric_testing_data.csv`, solely to reconcile the Naive test-RMSE figures reported in §9.9 and to confirm dataset row/column counts. Neither wrote to, nor modified, any project file.
+This submission audit updated this Markdown report and added the checklist. It inspected repository artifacts, ran local tests and data checks, and reviewed the public deployment and GitHub Actions evidence.
