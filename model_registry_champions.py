@@ -1,9 +1,13 @@
+import hashlib
+import json
 from math import isfinite
+from pathlib import Path
 from typing import Any
 
 from model_promotion import should_promote
 
-APPROVAL_TAG = "agentweather_validation_approval_v1"
+APPROVAL_FILENAME = "agentweather_validation_approval.json"
+APPROVED_DESCRIPTION_PREFIX = "AgentWeather validation-gated candidate."
 
 
 # Initial serving models and their compatible candidate families.
@@ -91,21 +95,42 @@ ACTIVE_CHAMPION_CONTRACT: dict[str, dict[str, Any]] = {
 }
 
 
+def artifact_digests(directory):
+    return {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest()
+        for path in directory.iterdir()
+        if path.is_file() and path.name != APPROVAL_FILENAME and not path.name.startswith(".")
+    }
+
+
 def resolve_registry_champion(registry, metric, config):
-    """Choose the newest compatible version whose recorded validation gate passed."""
+    """Serve a registry version only after verifying its gate evidence and artifact contents."""
     name = config["registry_model"]
     initial_version = int(config["registry_version"])
     versions = sorted(registry.get_models(name), key=lambda model: int(model.version), reverse=True)
     for model in versions:
-        if int(model.version) <= initial_version:
+        version = int(model.version)
+        if version <= initial_version:
             break
-        approval = model.get_tags().get(APPROVAL_TAG)
+        if not str(model.description or "").startswith(APPROVED_DESCRIPTION_PREFIX):
+            continue
+
+        directory = Path(model.download())
+        manifest = directory / APPROVAL_FILENAME
+        if not manifest.is_file():
+            continue
+        try:
+            approval = json.loads(manifest.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            continue
         if not isinstance(approval, dict):
             continue
+        previous_version = approval.get("incumbent_version")
         if (
             approval.get("metric") != metric
             or approval.get("model_name") != name
-            or approval.get("version") != int(model.version)
+            or not isinstance(previous_version, int)
+            or not initial_version <= previous_version < version
             or approval.get("evaluation_metric") != config["evaluation_metric"]
             or approval.get("direction") != config["direction"]
             or not isinstance(approval.get("validation_rmse"), (int, float))
@@ -117,6 +142,7 @@ def resolve_registry_champion(registry, metric, config):
             approval.get("candidate"), approval.get("incumbent"),
             approval.get("baseline"), direction=config["direction"],
         )
-        if qualifies:
-            return int(model.version), approval
+        digests = approval.get("artifact_sha256")
+        if qualifies and digests and digests == artifact_digests(directory):
+            return version, {**approval, "version": version}
     return initial_version, None

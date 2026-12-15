@@ -12,7 +12,13 @@ import pandas as pd
 from sklearn.metrics import mean_squared_error
 
 from model_promotion import should_promote
-from model_registry_champions import ACTIVE_CHAMPION_CONTRACT, APPROVAL_TAG, resolve_registry_champion
+from model_registry_champions import (
+    ACTIVE_CHAMPION_CONTRACT,
+    APPROVAL_FILENAME,
+    APPROVED_DESCRIPTION_PREFIX,
+    artifact_digests,
+    resolve_registry_champion,
+)
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 IMPROVEMENT_EPSILON = 1e-6
@@ -532,7 +538,8 @@ def _register_approved_candidate_version(
     contract_cfg: dict[str, Any],
     cand_info: dict[str, Any],
     model_registry: Any,
-) -> tuple[Any, float]:
+    approval: dict[str, Any],
+) -> int:
     """
     Package and register a strictly approved same-family candidate as a new version
     in Hopsworks Model Registry without deleting or overwriting existing versions.
@@ -652,11 +659,25 @@ def _register_approved_candidate_version(
         with open(stage_dir / "metadata.json", "w", encoding="utf-8") as f:
             json.dump(metadata, f, indent=4)
 
+        validation_rmse = float(metrics_payload["RMSE"] if metric == "Rain probability" else cand_info["candidate_score"])
+        if not np.isfinite(validation_rmse) or validation_rmse <= 0:
+            raise RuntimeError(f"Invalid validation RMSE for {reg_name}")
+        approval = {
+            **approval,
+            "validation_rmse": validation_rmse,
+            "artifact_sha256": artifact_digests(stage_dir),
+        }
+        if metric == "Rain probability":
+            approval["probability_threshold"] = float(cand_info["rain_data"]["threshold"])
+        (stage_dir / APPROVAL_FILENAME).write_text(
+            json.dumps(approval, indent=2, allow_nan=False), encoding="utf-8",
+        )
+
         module = getattr(model_registry, framework)
         model_instance = module.create_model(
             name=reg_name,
             metrics=metrics_payload,
-            description=description,
+            description=f"{APPROVED_DESCRIPTION_PREFIX} {description}",
         )
         registered = model_instance.save(
             str(stage_dir),
@@ -668,10 +689,7 @@ def _register_approved_candidate_version(
             remote_file = downloaded / source_file.name
             if not remote_file.is_file() or not cmp(source_file, remote_file, shallow=False):
                 raise RuntimeError(f"Registry artifact verification failed for {reg_name}: {source_file.name}")
-        rmse = cand_info["candidate_score"]
-        if metric == "Rain probability":
-            rmse = metrics_payload["RMSE"]
-        return registered, float(rmse)
+        return int(registered.version)
 
 
 def evaluate_all_promotions(
@@ -818,31 +836,25 @@ def evaluate_all_promotions(
         else:
             decision_code = "PROMOTE_NEW_VERSION"
             if apply_registry_writes:
-                registered, validation_rmse = _register_approved_candidate_version(
-                    metric=metric,
-                    contract_cfg=cfg,
-                    cand_info=cand_info,
-                    model_registry=model_registry,
-                )
-                new_version = int(registered.version)
                 approval = {
                     "metric": metric,
                     "model_name": reg_model,
-                    "version": new_version,
                     "incumbent_version": reg_version,
                     "evaluation_metric": eval_metric,
                     "direction": direction,
                     "candidate": cand_score,
                     "incumbent": inc_score,
                     "baseline": naive_score,
-                    "validation_rmse": validation_rmse,
                 }
-                if metric == "Rain probability":
-                    approval["probability_threshold"] = float(cand_info["rain_data"]["threshold"])
-                if new_version <= reg_version or not np.isfinite(validation_rmse) or validation_rmse <= 0:
-                    raise RuntimeError(f"Invalid registry version or validation RMSE for {reg_model}")
-                registered.add_tag(APPROVAL_TAG, approval)
-                if registered.get_tags().get(APPROVAL_TAG) != approval:
+                new_version = _register_approved_candidate_version(
+                    metric=metric,
+                    contract_cfg=cfg,
+                    cand_info=cand_info,
+                    model_registry=model_registry,
+                    approval=approval,
+                )
+                serving_version, _ = resolve_registry_champion(model_registry, metric, cfg)
+                if serving_version != new_version:
                     raise RuntimeError(f"Could not verify serving approval for {reg_model} v{new_version}")
                 write_executed = True
                 any_registry_write = True
@@ -879,7 +891,7 @@ def evaluate_all_promotions(
         "run_start_epoch": run_start_epoch,
         "any_registry_write_executed": any_registry_write,
         "activation_policy": (
-            "The Forecast Agent serves compatible versions with a verified validation approval tag. "
+            "The Forecast Agent serves compatible versions with verified validation evidence and artifact hashes. "
             "The gate checks the incumbent and naive baseline before registering artifacts."
         ),
         "metrics": decisions,

@@ -1,4 +1,5 @@
 from datetime import date
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -8,6 +9,13 @@ import pandas as pd
 
 from forecast_ledger_state import STATE_FEATURE_GROUP, latest_checkpoint
 from ingest_features import ingest_backfill
+from model_registry_champions import (
+    ACTIVE_CHAMPION_CONTRACT,
+    APPROVAL_FILENAME,
+    APPROVED_DESCRIPTION_PREFIX,
+    artifact_digests,
+    resolve_registry_champion,
+)
 from phase4.alert_agent import AlertAgent
 from phase4.graph import should_run_weather_report
 from phase4.ledger_store import LedgerStore
@@ -56,6 +64,28 @@ class SubmissionRegressionTests(unittest.TestCase):
             pd.testing.assert_frame_equal(remote["live_features_df"], graph_state["live_features_df"])
             failed = group.read.return_value.assign(completed=False)
             self.assertEqual(latest_checkpoint(failed), {})
+
+    def test_model_approval_uses_manifest_and_never_selects_a_corrupt_artifact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "model.keras").write_bytes(b"validated candidate artifact")
+            approval = {
+                "metric": "AQI", "model_name": "aqi_lstm", "incumbent_version": 1,
+                "evaluation_metric": "RMSE", "direction": "lower", "candidate": 12.0,
+                "incumbent": 17.0, "baseline": 20.0, "validation_rmse": 12.0,
+                "artifact_sha256": artifact_digests(root),
+            }
+            (root / APPROVAL_FILENAME).write_text(json.dumps(approval))
+            promoted = Mock(version=2, description=APPROVED_DESCRIPTION_PREFIX)
+            promoted.download.return_value = directory
+            orphan = Mock(version=3, description="Model registered without an approval manifest")
+            registry = Mock()
+            registry.get_models.return_value = [orphan, promoted]
+            config = ACTIVE_CHAMPION_CONTRACT["AQI"]
+            self.assertEqual(resolve_registry_champion(registry, "AQI", config)[0], 2)
+            orphan.download.assert_not_called()
+            (root / "model.keras").write_bytes(b"artifact no longer matches")
+            self.assertEqual(resolve_registry_champion(registry, "AQI", config), (1, None))
 
     def test_alert_episode_stays_active_without_another_hourly_report(self):
         agent = AlertAgent()
