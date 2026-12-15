@@ -666,10 +666,18 @@ def render_explainability(exp_bundle: dict[str, Any]) -> None:
 
     # --- Tab 2: AQI LSTM ---
     with tabs[1]:
-        aqi = models.get("AQI")
+        registry_aqi = exp_bundle.get("aqi_registry_explanation")
+        aqi = registry_aqi or models.get("AQI")
         if not aqi:
             st.info("AQI LSTM explainability data unavailable.")
         else:
+            if registry_aqi:
+                st.caption(
+                    f"{aqi['registry_model']} v{aqi['registry_version']} · Registry-verified snapshot · "
+                    f"Forecast run {aqi['source_run_id']}"
+                )
+            else:
+                st.caption("Phase 3 AQI model snapshot")
             ver = aqi["verification"]
             last6 = sum(r["share_of_total_pct"] for r in aqi["temporal_lag_attribution"][-6:])
             c1, c2, c3, c4 = st.columns(4)
@@ -757,9 +765,10 @@ def render_explainability(exp_bundle: dict[str, Any]) -> None:
                 ),
                 width="stretch",
             )
-            with st.expander("Static high-resolution AQI figures", icon=":material/image:"):
-                _render_png(plots.get("02_aqi_lstm_global_and_temporal.png"), "AQI LSTM global & temporal attribution")
-                _render_png(plots.get("03_aqi_lstm_local_explanations.png"), "AQI LSTM local explanations")
+            if not registry_aqi:
+                with st.expander("Static high-resolution AQI figures", icon=":material/image:"):
+                    _render_png(plots.get("02_aqi_lstm_global_and_temporal.png"), "AQI LSTM global & temporal attribution")
+                    _render_png(plots.get("03_aqi_lstm_local_explanations.png"), "AQI LSTM local explanations")
 
     # --- Tab 3: Temperature & Humidity SARIMAX ---
     with tabs[2]:

@@ -1386,6 +1386,7 @@ def load_model_selection_metadata(results_dir: Path = MULTIMETRIC_RESULTS_DIR) -
 
 def load_explainability_bundle(exp_dir: Path = EXPLAINABILITY_DIR) -> dict[str, Any]:
     summary, err = _safe_read_json(exp_dir / "explainability_summary.json")
+    aqi_registry_explanation, _ = _safe_read_json(exp_dir / "aqi_registry_explanation.json")
     tables: dict[str, pd.DataFrame] = {}
     tables_dir = exp_dir / "tables"
     if tables_dir.exists():
@@ -1401,6 +1402,7 @@ def load_explainability_bundle(exp_dir: Path = EXPLAINABILITY_DIR) -> dict[str, 
 
     return {
         "summary": summary,
+        "aqi_registry_explanation": aqi_registry_explanation,
         "tables": tables,
         "plots": plots,
         "error": err,

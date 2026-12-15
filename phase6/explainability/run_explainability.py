@@ -766,6 +766,8 @@ def explain_aqi_lstm(
     test_df: pd.DataFrame,
     live_seq_df: pd.DataFrame,
     latest_ts_str: str,
+    *,
+    compare_phase3_predictions: bool = True,
 ) -> dict[str, Any]:
     """Explain AQI LSTM via TensorFlow Integrated Gradients + grouped feature permutation importance."""
     model = tf.keras.models.load_model(model_path)
@@ -792,7 +794,7 @@ def explain_aqi_lstm(
     # Parity check against saved lstm_test_predictions.csv
     saved_pred_diff = None
     saved_pred_csv = PROJECT_ROOT / "lstm_test_predictions.csv"
-    if saved_pred_csv.exists():
+    if compare_phase3_predictions and saved_pred_csv.exists():
         saved_df = pd.read_csv(saved_pred_csv)
         if len(saved_df) == len(preds_all):
             saved_pred_diff = float(np.max(np.abs(saved_df["predicted"].to_numpy() - preds_all)))
@@ -959,9 +961,8 @@ def explain_aqi_lstm(
         "registry_version": promotion_entry["registry_version"],
         "selection_status": promotion_entry["status"],
         "artifact_paths": [
-            str(model_path.relative_to(PROJECT_ROOT)),
-            str(x_scaler_path.relative_to(PROJECT_ROOT)),
-            str(y_scaler_path.relative_to(PROJECT_ROOT)),
+            str(path.relative_to(PROJECT_ROOT)) if path.is_relative_to(PROJECT_ROOT) else path.name
+            for path in (model_path, x_scaler_path, y_scaler_path)
         ],
         "artifact_md5": {
             "model": file_md5(model_path),
@@ -992,8 +993,8 @@ def explain_aqi_lstm(
             "test_MAE": test_mae,
             "test_R2": test_r2,
             "validation_RMSE": float(selection_entry["validation_RMSE"]),
-            "validation_MAE": float(selection_entry["validation_MAE"]),
-            "validation_R2": float(selection_entry["validation_R2"]),
+            "validation_MAE": selection_entry.get("validation_MAE"),
+            "validation_R2": selection_entry.get("validation_R2"),
             "max_abs_diff_vs_saved_lstm_test_predictions_csv": saved_pred_diff,
             "ig_global_sequences": ig_n,
             "ig_global_baseline_aqi": float(f_b_phys[0]),
