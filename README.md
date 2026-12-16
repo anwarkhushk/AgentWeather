@@ -11,7 +11,7 @@
 
 ## Project Description
 
-AgentWeather is an end-to-end, automated forecasting system that predicts **six weather and air-quality metrics (eight modelled sub-targets)** for Karachi 24 hours into the future. The system ingests live weather, air-quality and UV data on an hourly schedule, maintains a three-year historical archive for supervised training, stores all features in a managed Feature Store, trains and compares statistical, classical machine-learning and deep-learning models under a strict chronological protocol, serves the selected champion models through a four-agent LangGraph reasoning layer, and exposes forecasts, explanations, agent telemetry and drift monitoring through a read-only Streamlit analytics dashboard. All ingestion, training, evaluation and agent execution is automated through GitHub Actions.
+AgentWeather is an end-to-end, automated forecasting system that predicts **six weather and air-quality metrics (eight modelled sub-targets)** for Karachi 24 hours into the future. The system schedules ingestion of live weather, air-quality and UV data hourly, maintains a three-year historical archive for supervised training, stores all features in a managed Feature Store, trains and compares statistical, classical machine-learning and deep-learning models under a strict chronological protocol, serves the selected champion models through a four-agent LangGraph reasoning layer, and exposes forecasts, explanations, agent telemetry and drift monitoring through a read-only Streamlit analytics dashboard. All ingestion, training, evaluation and agent execution is automated through GitHub Actions.
 
 ## Technologies Used
 
@@ -38,13 +38,14 @@ AgentWeather is an end-to-end, automated forecasting system that predicts **six 
 |---|---|
 | GitHub repository URL | [AgentWeather GitHub repository](https://github.com/anwarkhushk/AgentWeather) |
 | Public dashboard URL | [AgentWeather dashboard](https://agentweather.streamlit.app/) |
-| Latest successful hourly pipeline | [Run 49530167687](https://github.com/anwarkhushk/AgentWeather/actions/runs/49530167687), manual hourly-mode dispatch on 15 December 2026 |
-| Latest successful training and validation gate | [Run 49527643077](https://github.com/anwarkhushk/AgentWeather/actions/runs/49527643077), manual dispatch on 15 December 2026 |
-| Successful scheduled daily training | [Run 49352004341](https://github.com/anwarkhushk/AgentWeather/actions/runs/49352004341), earlier workflow revision |
-| Weather bulletin in daily mode | [Run 49355147156](https://github.com/anwarkhushk/AgentWeather/actions/runs/49355147156), manual daily-mode dispatch |
+| Latest verified native hourly pipeline | [Scheduled hourly run](https://github.com/anwarkhushk/AgentWeather/actions/runs/49880437319), 17 December 00:07 PKT |
+| Drift-triggered retraining and validation gate | [Drift retraining validation artifact](https://github.com/anwarkhushk/AgentWeather/actions/runs/49880437319/artifacts/17041181679) · [Assigned drift issue #5](https://github.com/anwarkhushk/AgentWeather/issues/5) |
+| Successful scheduled daily training | [Scheduled daily training](https://github.com/anwarkhushk/AgentWeather/actions/runs/49811347299), 16 December 18:46 PKT |
+| Scheduled daily bulletin | [Scheduled bulletin and drift retraining](https://github.com/anwarkhushk/AgentWeather/actions/runs/49810656126), 16 December 18:42 PKT |
+| Serving AQI explanation | [AQI v5 explanation](phase6/explainability/aqi_registry_explanation.json) · [Archived AQI v3 explanation](phase6/explainability/aqi_registry_explanation_v3.json) |
 | Project brief and readiness audit | [Final submission checklist](SUBMISSION_CHECKLIST.md) |
 
-> **Submission evidence update (15 December 2026, PKT).** The public app was reviewed across all six views and the latest workflow results were checked. The report retains the original offline evaluation and November local-run measurements. The updated production evidence is in §11.9. [Readiness and open items](SUBMISSION_CHECKLIST.md)
+> **Submission status as of 17 December 2026 PKT.** The forecasting, dashboard, scheduled bulletin and training, and live drift response passed. Sustained hourly execution remains the operational blocker. Hopsworks account-tier evidence remains open. [Final readiness checklist](SUBMISSION_CHECKLIST.md)
 
 ---
 
@@ -1316,11 +1317,23 @@ Latest recorded forecast set (`feature_timestamp 2026-11-25T23:00`, `target_time
 
 **Two important operational caveats about this sample.** First, **all 8 runs share the same `feature_timestamp` (`2026-11-25T23:00`)** and therefore produced **identical forecast values**. The local `merged_data.csv` window did not advance between runs, so these 8 runs demonstrate *pipeline reliability and logging*, **not** 8 independent forecasts. Second, **8 runs over ~22 hours is a very small operational sample**; no reliability or uptime claim can be made from it.
 
-### 11.4 (C) Alert Quality — Not Measurable from This Sample
+### 11.4 Alert quality against independent station observations
 
-**Zero alerts were triggered in the eight November local runs** (`alerts: []`). The December live run recorded three AQI advisories, one per audience (§11.9). The forecast values sit below every configured threshold: AQI `85.92 < 101`; temperature `24.67 °C` (between `10` and `35`); precipitation `0.0 < 2.5 mm`; rain probability `0.0065 < 0.15`; humidity `64.57%` (between `20%` and `85%`); UV `0.0 < 6`; wind speed `3.77 < 10.8 m/s`; wind direction `339.5°` outside the `0°–75°` dust sector.
+The audit applied the existing hazard rules to independent observations at Karachi's OPKC airport station. Each target hour and metric counted once, regardless of the number of audience messages. Station labels indicate a threshold crossing at that location and hour. They do not represent a city-wide official advisory. Wind speeds were converted from knots to m/s and wind direction used the measured speed and sector together. [Iowa Environmental Mesonet ASOS/AWOS/METAR archive](https://mesonet.agron.iastate.edu/request/download.phtml)
 
-**Therefore no alert precision, recall, accuracy or false-alarm rate can be computed, and none is reported.** The alert logic is deterministic rule evaluation verified by unit test 03 (thresholds and the three audiences), but its **real-world alerting quality is unmeasured**. Evaluating it would require an operating period containing actual hazard events.
+**Historical holdout.** The 2025 chronological weather holdout yielded 5,200 eligible target hours and 5,166 exact UTC station matches, with metric-specific exclusions for missing or unsuitable observations. The audit used the existing SARIMAX temperature and humidity artifacts, the archived LSTM wind-direction predictions aligned to their original holdout rows, and the wind-speed persistence baseline converted from km/h. These retrospective forecasts cover matched station hours from 29 May to 30 December 2025 UTC.
+
+| Hazard | Matched metric-hours | TP | FP | FN | TN | Precision | Recall | False-alarm rate |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Temperature | 5,154 | 49 | 13 | 196 | 4,896 | 79.03% | 20.00% | 0.26% |
+| Humidity | 5,154 | 172 | 842 | 495 | 3,645 | 16.96% | 25.79% | 18.77% |
+| Wind speed | 5,166 | 0 | 0 | 24 | 5,142 | Undefined | 0.00% | 0.00% |
+| Wind direction with elevated speed | 4,962 | 0 | 0 | 23 | 4,939 | Undefined | 0.00% | 0.00% |
+| Pooled | 20,436 | 221 | 855 | 738 | 18,622 | 20.54% | 23.04% | 4.39% |
+
+Precision is TP/(TP+FP), recall is TP/(TP+FN), and false-alarm rate is FP/(FP+TN). The pooled count is across metric-hours sharing the same station and dates. The wind rules missed every positive event in this holdout. A zero false-alarm rate can accompany zero detected events. [Alert rules](phase4/config.py) · [Historical weather predictions](multimetric_results/lstm_test_predictions.csv)
+
+**Live spot check.** The Hopsworks Forecast Ledger had 144 rows from 18 runs when queried. The audit required a 24-hour target horizon, issuance within the origin hour, a matured target and an exact station hour. It retained the latest applicable run per metric and target. Five matched hours from 10 to 16 December 2026 UTC yielded 20 metric-hours, all true negatives. Precision and recall are undefined. The observed false-alarm rate is 0/20. AQI, UV and rain alerts remain unscored here. The audit had no equivalent independent city-wide AQI or UV labels and did not establish a comparable rain observation protocol. The airport sample and historical results cannot establish live city-wide performance.
 
 ### 11.5 (C) Drift Detection Outcomes — Including an Important Negative Finding
 
@@ -1407,6 +1420,20 @@ The November local sample is retained in §§11.3–11.7. The later live observa
 | Regression suite | All 22 tests passed, including archive labels, full checkpoint restore, alert transitions and model artifact integrity. |
 
 ---
+
+### 11.11 Final production verification, 17 December 2026 PKT
+
+| Requirement | Evidence |
+|---|---|
+| Native hourly ingestion and persistence | The three scheduled hourly-workflow runs on the audited revision finished successfully. The latest run stored eight forecasts and a checkpoint with 245 input rows. Its origin matched the newest Hopsworks observation at 17 December 00:00 PKT, with target 18 December 00:00 PKT. [Scheduled hourly run](https://github.com/anwarkhushk/AgentWeather/actions/runs/49880437319) |
+| Scheduled daily bulletin and training | The daily-mode run generated a deterministic bulletin and Hopsworks retained it. Scheduled daily training finished with EDA and validation artifacts. [Scheduled bulletin and drift retraining](https://github.com/anwarkhushk/AgentWeather/actions/runs/49810656126) · [Scheduled daily training](https://github.com/anwarkhushk/AgentWeather/actions/runs/49811347299) |
+| Live drift response and notification | Hopsworks recorded nine breach decisions across three runs. The latest breached temperature (2.6003), humidity (1.5501) and wind direction (2.3795) against a ratio threshold of 1.35. The notification assigned the only repository collaborator and retraining completed. Assignment is verified. Inbox delivery and acknowledgement were outside the available evidence. [Assigned drift issue #5](https://github.com/anwarkhushk/AgentWeather/issues/5) · [Drift retraining validation artifact](https://github.com/anwarkhushk/AgentWeather/actions/runs/49880437319/artifacts/17041181679) |
+| AQI promotion and explanation | The drift run promoted v5 at validation RMSE 17.2596 versus v4 at 17.3828 and persistence at 25.7781. The latest forecast served v5. A read-only refresh verified registry SHA-256 hashes and reconstructed the exact contiguous 24-hour, eight-feature input. Integrated Gradients reproduced 87.4761 AQI within 0.000047 AQI. The Streamlit Explainability view passed a local rendering test with v5. [Scheduled hourly run](https://github.com/anwarkhushk/AgentWeather/actions/runs/49880437319) · [AQI v5 explanation](phase6/explainability/aqi_registry_explanation.json) · [Archived AQI v3 explanation](phase6/explainability/aqi_registry_explanation_v3.json) |
+| Free hosting and Feature Store | Streamlit Community Cloud displayed the production forecast and is a free hosting service. The public repository uses standard GitHub-hosted runners. Hopsworks Feature Store and Registry access are verified, while the project account's subscription tier requires account evidence. [Live dashboard](https://agentweather.streamlit.app/) · [Streamlit hosting](https://docs.streamlit.io/deploy/streamlit-community-cloud) · [GitHub Actions billing](https://docs.github.com/en/actions/concepts/billing-and-usage) · [Hopsworks pricing](https://www.hopsworks.ai/pricing) |
+
+The hourly workflow declares one run at minute 41, including the daily bulletin at 07:41 PKT. GitHub created two hourly-workflow records on 16 December PKT and the next at 00:07 on 17 December. Gaps between the three records were 5h 33m 17s and 5h 24m 55s. Their API `run_started_at` values equal `created_at`. The daily bulletin and training records appeared 11h 01m and 10h 53m after their declared slots. Execution logs show successful workflows, including one transient Hopsworks materialization failure resolved by the existing retry. The missing run records point to a gap before application execution. GitHub documents that it may delay or drop schedule events. Its API does not expose the cause of each absent event. [GitHub scheduler documentation](https://docs.github.com/en/actions/how-tos/troubleshoot-workflows#scheduled-workflows-running-at-unexpected-times) · [Actions history](https://github.com/anwarkhushk/AgentWeather/actions)
+
+The existing manual recovery is to dispatch the hourly workflow on `main` after confirming no ingestion run is pending or active and Hopsworks is stale. The earlier manual run verified that path. An unattended recovery would require an independent trigger with scoped repository access and an idempotency check against the intended hour. There is no independently provisioned trigger available to verify in this audit. The native cadence remains a submission blocker. [Verified manual dispatch](https://github.com/anwarkhushk/AgentWeather/actions/runs/49530167687)
 
 ## 12. Challenges and Solutions
 
@@ -1540,10 +1567,10 @@ The two halves of this section are kept strictly apart. **§13.1 describes what 
 
 21. **Drift effectiveness remains unmeasured.** The November sample included a wind-speed unit mismatch. The current live path compares wind in aligned units. The latest model-drift check had two matched actuals per applicable metric, below the three required for scoring.
 22. **Groq remains unverified live.** The deterministic bulletin fallback is verified.
-23. **Alert accuracy is unmeasured.** Live output included AQI advisories. There is no paired ground-truth hazard audit for precision, recall or false alarms.
-24. **Promotion has been verified for AQI LSTM v3.** Cross-family candidates still require compatible inference adapters, and the Phase 6 AQI attributions describe the Phase 3 artifact.
-25. **Drift notification and extra training have no live positive example in the audited runs.** The workflow branches are configured and the latest production run skipped both after recording no drift.
-26. **Sustained scheduled cadence and uptime remain unmeasured.** Current manual live runs passed. Earlier scheduled runs include both passes and failures.
+23. **Alert performance varies by hazard.** The independent historical station audit found low recall overall and no wind detections. The live spot check had no positive events. See §11.4.
+24. **AQI LSTM v5 promotion and explanation are verified.** Cross-family promotion still requires compatible inference adapters.
+25. **Live drift notification and retraining passed.** AQI v5 still awaited matched actuals in the latest audited run and UV lacks a ground reference.
+26. **Hourly delivery failed the audited cadence.** Native workflows passed when created, with more than five hours between observed runs. The sample does not establish uptime.
 27. **Remote state and repeated hazards.** The linked Forecast Ledger checkpoint persists each complete run. A sustained same-severity hazard remains visible as active while hourly news generation waits for a new alert.
 28. **The public dashboard was verified.** It reads Hopsworks when available and shows fallback or unavailable data when needed. It is scoped to Karachi.
 
@@ -1607,7 +1634,7 @@ AgentWeather set out to build an end-to-end automated system that forecasts six 
 - A **numerically verified explainability suite**: machine-precision exact linear decomposition for both SARIMAX models (`≤ 1.42e-14`), machine-precision Saabas attribution (`4.44e-16`), Integrated Gradients within `<0.3%` completeness error, exact identity attribution for all three baselines, and **byte-for-byte MD5 artifact verification** for the Phase 3 artifacts used in the original comparison.
 - A **six-section read-only dashboard** with tiered caching, graceful degradation and explicit zero-versus-unavailable formatting.
 
-The latest live verification is recorded in §11.10. The November logs establish an earlier local baseline. Three sub-targets retain persistence based on validation. Published model metrics describe offline results. Scheduled-run evidence, live drift-triggered notification and retraining, and attributions for the promoted AQI model remain open in the checklist.
+Section 11.11 records the latest production verification, including native runs, successful drift response and the explanation for AQI v5. The independent alert audit appears in §11.4. Sustained hourly delivery and confirmation of the Hopsworks Free account tier remain open.
 
 The strongest outcomes are **temperature** (test R² `0.937`, MAE `0.70 °C`), **UV** (R² `0.936`), **humidity** (R² `0.779`) and **AQI** (R² `0.554` with a `~30%` improvement over persistence). The weakest are **wind speed**, **precipitation amount** and **rain probability**, each with a documented physical reason and a concrete remediation path in §13.2. What exists today is an implemented, auditable forecasting system with scheduled automation and documented operational limitations — which is the right foundation for the improvements that follow.
 
@@ -1631,7 +1658,7 @@ The strongest outcomes are **temperature** (test R² `0.937`, MAE `0.70 °C`), *
 |---|---|
 | **Public dashboard URL** | [AgentWeather dashboard](https://agentweather.streamlit.app/) |
 
-The live deployment and its Hopsworks data sources were checked on 15 December 2026 PKT. See §11.10 for the observed run and forecast target.
+The public forecast and its Hopsworks run were checked on 17 December 2026 PKT. See §11.11 for the observed forecast and AQI explanation evidence.
 
 ### 15.3 Repository Layout
 
@@ -1813,7 +1840,7 @@ python phase6/explainability/run_explainability.py
 
 ## Appendix D — Submission sign-off
 
-See the [final submission checklist](SUBMISSION_CHECKLIST.md) for the brief-by-brief review and each open verification item. Public dashboard and Actions evidence is linked in Repository and Deployment and §11.9. The retained November offline figures are historical evidence.
+See the [final submission checklist](SUBMISSION_CHECKLIST.md) for the brief-by-brief review and each open verification item. Public dashboard and Actions evidence is linked in Repository and Deployment and §11.11. The retained November offline figures are historical evidence.
 
 ## Appendix E — Modification Statement
 
