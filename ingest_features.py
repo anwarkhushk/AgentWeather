@@ -1,4 +1,5 @@
 import argparse
+import os
 from datetime import date, timedelta
 from pathlib import Path
 from shutil import copyfile
@@ -97,7 +98,13 @@ def ingest_live(publish):
         aqi.to_csv(aqi_path, index=False)
         uv = fetch_live_uv(uv_path)
         cutoff = pd.Timestamp.now(tz="Asia/Karachi").tz_localize(None).floor("h")
-        construct_features(aqi, weather, uv, cutoff).to_csv(merged_path, index=False)
+        features = construct_features(aqi, weather, uv, cutoff)
+        expected = os.getenv("EXPECTED_FORECAST_HOUR")
+        if publish and expected:
+            origin = pd.Timestamp(features["timestamp"].max()).tz_localize("Asia/Karachi").tz_convert("UTC")
+            if origin != pd.Timestamp(expected):
+                raise RuntimeError(f"Expected observation hour {expected}, received {origin}. Refusing upload")
+        features.to_csv(merged_path, index=False)
         if publish:
             run_script("upload_to_hopworks.py", workspace)
         for path in (weather_path, aqi_path, uv_path, merged_path):

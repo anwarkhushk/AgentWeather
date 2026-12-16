@@ -2,6 +2,8 @@ name: Hourly Feature Ingestion & Agentic Pipeline
 
 on:
   schedule:
+    # A second opportunity 30 minutes apart. Only one publication per UTC origin.
+    - cron: "11 * * * *"
     - cron: "41 0-1,3-23 * * *"
     - cron: "41 2 * * *"
   workflow_dispatch:
@@ -63,7 +65,10 @@ jobs:
           print("Required secrets verified present (values masked).")
           '
 
-      - name: Wait for active Hopsworks materialization executions to finish
+      - name: Wait for Hopsworks and check the current forecast hour
+        id: slot
+        env:
+          INPUT_RUN_TYPE: ${{ inputs.run_type }}
         run: |
           python -c '
           import time
@@ -101,47 +106,27 @@ jobs:
                   )
               print(f"Active Hopsworks materialization jobs found: {active_jobs}. Waiting {POLL_INTERVAL_SECONDS}s...")
               time.sleep(POLL_INTERVAL_SECONDS)
+          from hourly_schedule import plan
+          plan(project.get_feature_store())
           '
 
       - name: Ingest and publish the live hourly features
+        if: steps.slot.outputs.mode != 'skip'
+        env:
+          EXPECTED_FORECAST_HOUR: ${{ steps.slot.outputs.hour }}
         run: python ingest_features.py --publish
 
       # DriftAgent reads the versioned Phase 3 training split from the checkout.
       # Daily and drift-triggered training still read the Feature Store directly.
       - name: Run Phase 4 LangGraph Multi-Agent Pipeline (run_phase4_agents.py)
+        if: steps.slot.outputs.mode != 'skip'
         env:
-          INPUT_RUN_TYPE: ${{ github.event.inputs.run_type }}
-          EVENT_SCHEDULE: ${{ github.event.schedule }}
-        run: |
-          python -c '
-          import os, subprocess, sys
-          from datetime import datetime, timezone
-
-          requested = os.environ.get("INPUT_RUN_TYPE", "").strip().lower()
-          schedule = os.environ.get("EVENT_SCHEDULE", "").split()
-          if requested in ("hourly", "daily"):
-              run_type = requested
-          elif schedule:
-              run_type = "daily" if schedule[1] == "2" else "hourly"
-          else:
-              # Keep the existing automatic mode for manual runs.
-              run_type = "daily" if datetime.now(timezone.utc).hour == 2 else "hourly"
-
-          cmd = [
-              sys.executable,
-              "run_phase4_agents.py",
-              "--run-type",
-              run_type,
-              "--use-remote-hopsworks",
-              "--enable-remote-writes",
-          ]
-          print("Executing:", " ".join(cmd), flush=True)
-          res = subprocess.run(cmd)
-          sys.exit(res.returncode)
-          '
+          RUN_TYPE: ${{ steps.slot.outputs.mode }}
+        run: python run_phase4_agents.py --run-type "$RUN_TYPE" --use-remote-hopsworks --enable-remote-writes
 
       - name: Extract retrain_triggered from shared_state.json
         id: check_drift
+        if: steps.slot.outputs.mode != 'skip'
         run: |
           python -c '
           import json, os
