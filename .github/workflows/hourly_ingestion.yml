@@ -71,41 +71,11 @@ jobs:
           INPUT_RUN_TYPE: ${{ inputs.run_type }}
         run: |
           python -c '
-          import time
           import hopsworks
-
-          ACTIVE_STATES = {"INITIALIZING", "RUNNING", "ACCEPTED", "NEW", "SUBMITTED"}
-          MAX_WAIT_SECONDS = 600
-          POLL_INTERVAL_SECONDS = 20
+          from materialization import HOURLY, wait_for_materializations
 
           project = hopsworks.login(engine="python")
-          jobs_api = project.get_jobs_api()
-          deadline = time.time() + MAX_WAIT_SECONDS
-
-          while True:
-              active_jobs = []
-              for job in jobs_api.get_jobs():
-                  name = getattr(job, "name", "")
-                  if "offline_fg_materialization" not in name:
-                      continue
-                  try:
-                      execs = job.get_executions() or []
-                  except Exception:
-                      execs = []
-                  for ex in execs[:3]:
-                      state = str(getattr(ex, "state", "")).upper()
-                      if state in ACTIVE_STATES:
-                          ex_id = getattr(ex, "id", "?")
-                          active_jobs.append(f"{name}(id={ex_id}, state={state})")
-              if not active_jobs:
-                  print("No active Hopsworks materialization jobs detected. Proceeding.")
-                  break
-              if time.time() >= deadline:
-                  raise RuntimeError(
-                      f"Timed out after {MAX_WAIT_SECONDS}s waiting for active Hopsworks jobs: {active_jobs}"
-                  )
-              print(f"Active Hopsworks materialization jobs found: {active_jobs}. Waiting {POLL_INTERVAL_SECONDS}s...")
-              time.sleep(POLL_INTERVAL_SECONDS)
+          wait_for_materializations(project, HOURLY)
           from hourly_schedule import plan
           plan(project.get_feature_store())
           '
