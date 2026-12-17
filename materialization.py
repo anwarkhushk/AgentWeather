@@ -8,6 +8,12 @@ TRAINING = ("historical_aqi_features_1", "historical_multimetric_features_1")
 WAIT_SECONDS = 600
 
 
+def _terminal(ex):
+    # Spark can publish a final status while still AGGREGATING_LOGS.
+    return ex.state in {"FINISHED", "FAILED", "KILLED", "INITIALIZATION_FAILED",
+                        "APP_MASTER_START_FAILED", "FRAMEWORK_FAILURE"} and ex.success is not None
+
+
 def wait_for_materializations(project, groups, timeout=WAIT_SECONDS):
     names = {f"{group}_offline_fg_materialization" for group in groups}
     api = project.get_jobs_api()
@@ -21,8 +27,7 @@ def wait_for_materializations(project, groups, timeout=WAIT_SECONDS):
             job = jobs[name]
             # A failed status read must not be mistaken for an idle job.
             for ex in job.get_executions():
-                if ex.state in {"FINISHED", "FAILED", "KILLED", "INITIALIZATION_FAILED",
-                                "APP_MASTER_START_FAILED", "FRAMEWORK_FAILURE"} and ex.success is not None:
+                if _terminal(ex):
                     continue
                 label = f"{job.name} id={ex.id} state={ex.state} submitted={ex.submission_time}"
                 if ex.state == "INITIALIZING" and ex.submission_time:
@@ -60,7 +65,7 @@ def insert_and_materialize(feature_group, dataframe):
         while True:
             # Match the submitted ID, never the most recent job by position.
             current = next((ex for ex in job.get_executions() if ex.id == execution.id), None)
-            if current is not None and current.success is not None:
+            if current is not None and _terminal(current):
                 break
             remaining = deadline - monotonic()
             if remaining <= 0:

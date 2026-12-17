@@ -77,3 +77,16 @@ class MaterializationSafety(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "KILLED"):
             m.insert_and_materialize(self.group, [])
         self.job.run.assert_called_once()
+
+    @patch("materialization.sleep")
+    def test_aggregating_failed_logs_waits_for_terminal_state_before_retry(self, sleep):
+        pending = execution("AGGREGATING_LOGS", False)
+        pending.final_status = "FAILED"
+        self.job.run.side_effect = [execution("NEW"), execution("NEW", number=2)]
+        self.job.get_executions.side_effect = [
+            [pending], [execution("FAILED", False)], [execution("FINISHED", True, 2)]
+        ]
+        m.insert_and_materialize(self.group, [])
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [8, 15])
+        self.group.insert.assert_called_once()
+        self.assertEqual(self.job.run.call_count, 2)
