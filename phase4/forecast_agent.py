@@ -60,6 +60,10 @@ def _normalize_to_karachi_naive(ts_val: Any) -> pd.Timestamp:
     return ts
 
 
+class ForecastOriginMismatch(RuntimeError):
+    """Abort the graph before any side effects for an unclaimed forecast hour."""
+
+
 class ForecastAgent:
     """
     Phase 4 Forecast Agent:
@@ -780,6 +784,16 @@ class ForecastAgent:
                 run_id=run_id, raw_df=raw_df
             )
             new_entries = list(forecasts.values())
+            expected = os.getenv("EXPECTED_FORECAST_HOUR")
+            if expected:
+                locked = _normalize_to_karachi_naive(expected)
+                if not new_entries or any(
+                    _normalize_to_karachi_naive(entry.get("feature_timestamp")) != locked
+                    for entry in new_entries
+                ):
+                    raise ForecastOriginMismatch(
+                        f"Forecast origin differs from locked hour {expected}. Refusing publication."
+                    )
             persist_result = self.ledger_store.record_forecasts(new_entries)
             ledger_entries.extend(new_entries)
 
@@ -819,6 +833,8 @@ class ForecastAgent:
                 "agent_execution_log": exec_log,
                 "errors": errors,
             }
+        except ForecastOriginMismatch:
+            raise
         except Exception as exc:
             err_msg = f"ForecastAgent error: {exc}"
             errors.append(err_msg)

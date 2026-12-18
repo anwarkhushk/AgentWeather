@@ -7,6 +7,7 @@ import hopsworks
 from dotenv import load_dotenv
 
 from materialization import insert_and_materialize
+from phase4.feature_adapter import MIN_POST_FIX_COMMIT_ROWS
 
 
 def prepare_raw_weather_payload(weather_df: pd.DataFrame) -> pd.DataFrame:
@@ -40,6 +41,19 @@ def observation_batch(df, stored, hour):
     recent = stamps.between(hour - pd.Timedelta(hours=72), hour, inclusive="left")
     missing = recent & ~stamps.isin(known)
     return df.loc[missing | stamps.eq(hour)].reset_index(drop=True)
+
+
+def verified_feature_batch(df, stored, hour):
+    """Refresh the required contiguous feature window without revising prior observations."""
+    batch = observation_batch(df, stored, hour)
+    required = pd.date_range(end=hour, periods=MIN_POST_FIX_COMMIT_ROWS, freq="h")
+    prior = stored.loc[stored["timestamp"].isin(required[:-1]), df.columns]
+    if prior["timestamp"].duplicated().any() or not prior["location"].eq("karachi").all():
+        raise RuntimeError("Ambiguous stored feature window")
+    refreshed = pd.concat([prior, batch], ignore_index=True).sort_values("timestamp")
+    if not required.isin(refreshed["timestamp"]).all() or refreshed["timestamp"].duplicated().any():
+        raise RuntimeError("Incomplete hourly feature window, refusing partial publication")
+    return refreshed.reset_index(drop=True)
 
 
 def main() -> None:
@@ -90,14 +104,18 @@ def main() -> None:
         expected = os.getenv("EXPECTED_FORECAST_HOUR")
         if expected:
             hour = pd.Timestamp(expected)
-            stored = feature_group.select(["timestamp"]).read()
-            df = observation_batch(df, stored, hour)
+            if name == "weather_features":
+                stored = feature_group.read()
+                df = verified_feature_batch(df, stored, hour)
+            else:
+                stored = feature_group.select(["timestamp"]).read()
+                df = observation_batch(df, stored, hour)
         print(f"Uploading {len(df)} records...")
 
         insert_and_materialize(feature_group, df)
 
         if expected:
-            prior = df.loc[df["timestamp"] < hour, "timestamp"]
+            prior = df.loc[(df["timestamp"] < hour) & ~df["timestamp"].isin(stored["timestamp"]), "timestamp"]
             print(f"{name} v{version} delayed observation rows={len(prior)} UTC={prior.astype(str).tolist()}")
         print(f"Successfully uploaded: {name} v{version}")
 

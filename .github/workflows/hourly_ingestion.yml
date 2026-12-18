@@ -89,6 +89,7 @@ jobs:
       - name: Run Phase 4 LangGraph Multi-Agent Pipeline (run_phase4_agents.py)
         if: steps.slot.outputs.mode != 'skip'
         env:
+          EXPECTED_FORECAST_HOUR: ${{ steps.slot.outputs.hour }}
           RUN_TYPE: ${{ steps.slot.outputs.mode }}
         run: python run_phase4_agents.py --run-type "$RUN_TYPE" --use-remote-hopsworks --enable-remote-writes
 
