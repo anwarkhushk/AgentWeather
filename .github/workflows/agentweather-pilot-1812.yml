@@ -1,0 +1,107 @@
+name: AgentWeather three-hour pilot
+run-name: UTC pilot cycle ${{ inputs.cycle }}
+on:
+  workflow_dispatch:
+    inputs:
+      cycle:
+        type: choice
+        required: true
+        options: ['1', '2', '3']
+      root:
+        type: string
+        required: true
+      parent:
+        type: string
+        required: true
+      revision:
+        type: string
+        required: true
+permissions: {}
+env:
+  CYCLE: ${{ inputs.cycle }}
+  ROOT: ${{ inputs.root }}
+  PARENT: ${{ inputs.parent }}
+  REVISION: ${{ inputs.revision }}
+  # 18 December 2026, 18:16 / 19:16 / 20:16 UTC
+  FIRST: '1797617760'
+jobs:
+  timer:
+    if: >-
+      github.repository == 'anwarkhushk/AgentWeather' &&
+      github.ref == 'refs/heads/main' && github.sha == inputs.revision &&
+      github.run_attempt == 1 && github.run_number <= 3 &&
+      ((github.run_number == 1 && github.actor == 'anwarkhushk') ||
+       (github.run_number > 1 && github.actor == 'github-actions[bot]'))
+    environment: ${{ github.run_number == 1 && 'agentweather-pilot-1812-start' || 'agentweather-pilot-1812-hour' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$CYCLE" == "$GITHUB_RUN_NUMBER" && "$CYCLE" =~ ^[123]$ ]]
+          target=$((FIRST + (CYCLE - 1) * 3600))
+          now=$(date +%s)
+          echo "target=$(date -u -d @$target +%FT%TZ) actual=$(date -u +%FT%TZ)"
+          (( now >= target && now < target + 600 ))
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)" == "$REVISION" ]]
+          if [[ "$CYCLE" == 1 ]]; then
+            [[ "$ROOT" == 0 && "$PARENT" == 0 ]]
+          else
+            [[ "$ROOT" =~ ^[1-9][0-9]+$ && "$PARENT" =~ ^[1-9][0-9]+$ ]]
+            for id in "$ROOT" "$PARENT"; do
+              expected=$((CYCLE - 1))
+              if [[ "$id" == "$ROOT" ]]; then expected=1; fi
+              gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" |
+                jq -e --argjson n "$expected" --arg sha "$REVISION" '
+                  .path == ".github/workflows/agentweather-pilot-1812.yml" and
+                  .event == "workflow_dispatch" and .head_branch == "main" and
+                  .head_sha == $sha and .run_number == $n and .run_attempt == 1 and
+                  (.conclusion == "success" or .status == "in_progress")'
+            done
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PARENT/jobs" |
+              jq -e '[.jobs[] | select(.name | endswith("Hourly Ingestion, Feature Store Upload & Phase 4 Agents")) | .conclusion] == ["success"]'
+            if [[ "$CYCLE" == 2 ]]; then [[ "$ROOT" == "$PARENT" ]]; else [[ "$ROOT" != "$PARENT" ]]; fi
+          fi
+          echo "validated=$(date -u +%FT%T.%3NZ) cycle=$CYCLE parent=$PARENT root=$ROOT"
+  ingest:
+    needs: timer
+    if: github.run_attempt == 1
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/hourly_ingestion.yml
+    secrets: inherit
+
+  # Start the next waiting period independently of training.
+  relay:
+    concurrency:
+      group: agentweather-pilot-1812-dispatch
+      cancel-in-progress: false
+    if: github.run_number < 3 && github.run_attempt == 1
+    needs: timer
+    permissions:
+      actions: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$CYCLE" == "$GITHUB_RUN_NUMBER" && "$CYCLE" =~ ^[12]$ ]]
+          (( $(date +%s) < FIRST + (CYCLE - 1) * 3600 + 600 ))
+          if [[ "$CYCLE" == 1 ]]; then ROOT="$GITHUB_RUN_ID"; fi
+          body=$(jq -nc --arg cycle "$((CYCLE+1))" --arg root "$ROOT" --arg parent "$GITHUB_RUN_ID" --arg revision "$REVISION" '{ref:"main",inputs:{$cycle,$root,$parent,$revision}}')
+          echo "dispatch_request=$(date -u +%FT%T.%3NZ) parent=$GITHUB_RUN_ID"
+          curl --fail-with-body --silent --show-error --max-time 20 --retry 0 \
+            -H "Authorization: Bearer $GH_TOKEN" -H "X-GitHub-Api-Version: 2026-03-10" \
+            -H 'Content-Type: application/json' --data "$body" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/agentweather-pilot-1812.yml/dispatches" |
+            jq -e 'select(.workflow_run_id != null) | {workflow_run_id,html_url}'
+          echo "dispatch_response=$(date -u +%FT%T.%3NZ)"
+
