@@ -1,0 +1,170 @@
+name: AgentWeather three-hour pilot
+run-name: UTC pilot cycle ${{ inputs.cycle }}
+on:
+  workflow_dispatch:
+    inputs:
+      cycle:
+        type: choice
+        required: true
+        options: ['1', '2', '3']
+      root:
+        type: string
+        required: true
+      parent:
+        type: string
+        required: true
+      revision:
+        type: string
+        required: true
+permissions: {}
+env:
+  CYCLE: ${{ inputs.cycle }}
+  ROOT: ${{ inputs.root }}
+  PARENT: ${{ inputs.parent }}
+  REVISION: ${{ inputs.revision }}
+  # 18 December 2026, 20:03 / 21:03 / 22:03 UTC
+  FIRST: '1797624180'
+jobs:
+  timer:
+    if: >-
+      github.repository == 'anwarkhushk/AgentWeather' &&
+      github.ref == 'refs/heads/main' && github.sha == inputs.revision &&
+      github.run_attempt == 1 && github.run_number <= 3 &&
+      ((github.run_number == 1 && github.actor == 'anwarkhushk') ||
+       (github.run_number > 1 && github.actor == 'github-actions[bot]'))
+    environment: ${{ github.run_number == 1 && 'agentweather-verified-pilot-start' || 'agentweather-verified-pilot-hour' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$CYCLE" == "$GITHUB_RUN_NUMBER" && "$CYCLE" =~ ^[123]$ ]]
+          target=$((FIRST + (CYCLE - 1) * 3600))
+          now=$(date +%s)
+          echo "target=$(date -u -d @$target +%FT%TZ) actual=$(date -u +%FT%TZ)"
+          (( now >= target && now < target + 600 ))
+          [[ "$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq .commit.sha)" == "$REVISION" ]]
+          if [[ "$CYCLE" == 1 ]]; then
+            [[ "$ROOT" == 0 && "$PARENT" == 0 ]]
+          else
+            [[ "$ROOT" =~ ^[1-9][0-9]+$ && "$PARENT" =~ ^[1-9][0-9]+$ ]]
+            for id in "$ROOT" "$PARENT"; do
+              expected=$((CYCLE - 1))
+              if [[ "$id" == "$ROOT" ]]; then expected=1; fi
+              gh api "repos/$GITHUB_REPOSITORY/actions/runs/$id" |
+                jq -e --argjson n "$expected" --arg sha "$REVISION" '
+                  .path == ".github/workflows/agentweather-verified-pilot.yml" and
+                  .event == "workflow_dispatch" and .head_branch == "main" and
+                  .head_sha == $sha and .run_number == $n and .run_attempt == 1 and
+                  .conclusion == "success"'
+            done
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$PARENT/jobs" |
+              jq -e '[.jobs[] | select(.name == "Verify persisted hour") | .conclusion] == ["success"]'
+            if [[ "$CYCLE" == 2 ]]; then [[ "$ROOT" == "$PARENT" ]]; else [[ "$ROOT" != "$PARENT" ]]; fi
+          fi
+          echo "validated=$(date -u +%FT%T.%3NZ) cycle=$CYCLE parent=$PARENT root=$ROOT"
+  ingest:
+    needs: timer
+    if: github.run_attempt == 1
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/hourly_ingestion.yml
+    secrets: inherit
+
+  verify:
+    name: Verify persisted hour
+    needs: ingest
+    if: github.run_attempt == 1
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+          cache: pip
+          cache-dependency-path: requirements-ci.txt
+      - run: python -m pip install -r requirements-ci.txt
+      - name: Read back exact UTC origin, ledger and checkpoint
+        env:
+          HOPSWORKS_API_KEY: ${{ secrets.HOPSWORKS_API_KEY }}
+        run: |
+          python - <<'PY'
+          import math, os
+          import hopsworks
+          import pandas as pd
+          from hourly_schedule import METRICS, decide
+          from forecast_ledger_state import decode_checkpoint
+
+          hour = pd.Timestamp(int(os.environ["FIRST"]), unit="s", tz="UTC").floor("h")
+          hour += pd.Timedelta(hours=int(os.environ["CYCLE"]) - 1)
+          fs = hopsworks.login(engine="python").get_feature_store()
+          if decide(fs, hour) != "skip":
+              raise RuntimeError("Missing forecast or unverified checkpoint")
+          ledger = fs.get_feature_group(name="forecast_ledger", version=1).read()
+          rows = ledger[pd.to_datetime(ledger.feature_timestamp, utc=True).eq(hour)]
+          run = rows.run_id.iloc[0]
+          states = fs.get_feature_group(name="forecast_ledger_state", version=1).read()
+          saved = states[states.run_id.eq(run) & states.completed.eq(True)]
+          if len(saved) != 1:
+              raise RuntimeError("Expected exactly one completed checkpoint")
+          state = decode_checkpoint(saved.iloc[0].checkpoint, include_inputs=True)
+          features = fs.get_feature_group(name="weather_features", version=2).read()
+          wanted = pd.date_range(end=hour, periods=24, freq="h").tolist()
+          inputs = pd.to_datetime(state["live_features_df"].timestamp, utc=True).sort_values()
+          stored = pd.to_datetime(features.timestamp, utc=True)
+          if inputs.tail(24).tolist() != wanted or stored[stored.isin(wanted)].sort_values().tolist() != wanted:
+              raise RuntimeError("Input sequence does not match the targeted 24 hours")
+          if (len(rows) != 8 or rows.run_id.nunique() != 1 or state["run_id"] != run or
+                  set(rows.metric) != METRICS or set(state["forecasts"]) != METRICS or
+                  not pd.to_datetime(rows.target_timestamp, utc=True).eq(hour + pd.Timedelta(hours=24)).all()):
+              raise RuntimeError("Wrong origin, target, duplicates or incomplete forecasts")
+          for row in rows.itertuples():
+              if not math.isclose(float(row.forecast_value), float(state["forecasts"][row.metric]["forecast_value"]), abs_tol=0.0001):
+                  raise RuntimeError("Forecast differs from checkpoint")
+          nodes = state["node_statuses"]
+          if any(nodes.get(k) != "SUCCESS" for k in ("forecast_agent","alert_agent","drift_agent")):
+              raise RuntimeError("Unsuccessful agent")
+          if nodes.get("weather_report_agent") not in ("SUCCESS","SKIPPED_HOURLY_NO_NEW_ALERT"):
+              raise RuntimeError("Review weather report before continuing")
+          print(f"Verified {hour} run={run} inputs=24 forecasts=8 checkpoints=1")
+          PY
+
+  # Reserve the next timer. Its gate requires the completed parent verification.
+  relay:
+    concurrency:
+      group: agentweather-verified-pilot-dispatch
+      cancel-in-progress: false
+    if: github.run_number < 3 && github.run_attempt == 1
+    needs: timer
+    permissions:
+      actions: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$CYCLE" == "$GITHUB_RUN_NUMBER" && "$CYCLE" =~ ^[12]$ ]]
+          (( $(date +%s) < FIRST + (CYCLE - 1) * 3600 + 600 ))
+          if [[ "$CYCLE" == 1 ]]; then ROOT="$GITHUB_RUN_ID"; fi
+          body=$(jq -nc --arg cycle "$((CYCLE+1))" --arg root "$ROOT" --arg parent "$GITHUB_RUN_ID" --arg revision "$REVISION" '{ref:"main",inputs:{$cycle,$root,$parent,$revision}}')
+          echo "dispatch_request=$(date -u +%FT%T.%3NZ) parent=$GITHUB_RUN_ID"
+          curl --fail-with-body --silent --show-error --max-time 20 --retry 0 \
+            -H "Authorization: Bearer $GH_TOKEN" -H "X-GitHub-Api-Version: 2026-03-10" \
+            -H 'Content-Type: application/json' --data "$body" \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/actions/workflows/agentweather-verified-pilot.yml/dispatches" |
+            jq -e 'select(.workflow_run_id != null) | {workflow_run_id,html_url}'
+          echo "dispatch_response=$(date -u +%FT%T.%3NZ)"
+
