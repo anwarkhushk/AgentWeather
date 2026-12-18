@@ -90,3 +90,28 @@ class MaterializationSafety(unittest.TestCase):
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [8, 15])
         self.group.insert.assert_called_once()
         self.assertEqual(self.job.run.call_count, 2)
+
+    @patch("materialization.sleep")
+    def test_two_terminal_failures_recover_without_reinserting(self, sleep):
+        self.job.run.side_effect = [execution("NEW", number=i) for i in range(3)]
+        self.job.get_executions.side_effect = [
+            [execution("FAILED", False, 0)], [execution("FAILED", False, 1)],
+            [execution("FINISHED", True, 2)]
+        ]
+        m.insert_and_materialize(self.group, [])
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [15, 60])
+        self.group.insert.assert_called_once()
+
+    @patch("materialization.sleep")
+    def test_never_launch_fourth_attempt(self, sleep):
+        self.job.get_executions.return_value = [execution("FAILED", False)]
+        with self.assertRaisesRegex(RuntimeError, "ended in FAILED"):
+            m.insert_and_materialize(self.group, [])
+        self.assertEqual(self.job.run.call_count, 3)
+        self.group.insert.assert_called_once()
+
+    def test_conflicting_active_execution_prevents_retry(self):
+        self.job.get_executions.return_value = [execution("FAILED", False), execution("RUNNING", number=9)]
+        with self.assertRaisesRegex(RuntimeError, "Concurrent"):
+            m.insert_and_materialize(self.group, [])
+        self.job.run.assert_called_once()

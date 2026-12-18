@@ -1,0 +1,39 @@
+name: Check current hour after a scheduled pipeline
+on:
+  workflow_run:
+    workflows:
+      - Hourly Feature Ingestion & Agentic Pipeline
+      - Daily & Drift-Triggered Model Training Pipeline
+    types: [completed]
+    branches: [main]
+
+# Only a native scheduled run may initiate a single follow-up. The called
+# workflow checks the current UTC hour under the same ingestion job lock.
+jobs:
+  boundary:
+    if: >-
+      github.event.workflow_run.event == 'schedule' &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      contains(fromJSON('["success","failure"]'), github.event.workflow_run.conclusion)
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      crossed: ${{ steps.time.outputs.crossed }}
+    steps:
+      - id: time
+        env:
+          START: ${{ github.event.workflow_run.created_at }}
+          END: ${{ github.event.workflow_run.updated_at }}
+        run: |
+          if [[ -n "$START" && -n "$END" && "${START:0:13}" != "${END:0:13}" ]]; then
+            echo "crossed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  current_hour:
+    needs: boundary
+    if: needs.boundary.outputs.crossed == 'true'
+    permissions:
+      contents: read
+      issues: write
+    uses: ./.github/workflows/hourly_ingestion.yml
+    secrets: inherit

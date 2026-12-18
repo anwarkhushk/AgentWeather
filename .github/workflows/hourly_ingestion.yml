@@ -2,10 +2,9 @@ name: Hourly Feature Ingestion & Agentic Pipeline
 
 on:
   schedule:
-    # A second opportunity 30 minutes apart. Only one publication per UTC origin.
-    - cron: "11 * * * *"
-    - cron: "41 0-1,3-23 * * *"
-    - cron: "41 2 * * *"
+    # Three chances, spaced by the observed ~20 min ingestion runtime.
+    - cron: "6,26,46 * * * *"
+  workflow_call:
   workflow_dispatch:
     inputs:
       run_type:
@@ -18,12 +17,11 @@ on:
           - hourly
           - daily
 
-concurrency:
-  group: agentweather-hourly-ingestion
-  cancel-in-progress: false
-
 jobs:
   hourly_pipeline:
+    concurrency:
+      group: agentweather-hourly-ingestion
+      cancel-in-progress: false
     name: Hourly Ingestion, Feature Store Upload & Phase 4 Agents
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -114,6 +112,8 @@ jobs:
               out.write(f"retrain_triggered={val}\n")
               out.write("drift_notice=" + json.dumps(notices, ensure_ascii=True) + "\n")
           print(f"Drift Agent retrain_triggered={val}")
+          from hourly_schedule import record_delivery
+          record_delivery(state)
           '
 
   drift_triggered_retraining:

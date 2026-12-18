@@ -1,4 +1,6 @@
 
+import os
+
 import numpy as np
 import pandas as pd
 import hopsworks
@@ -25,6 +27,19 @@ def prepare_raw_weather_payload(weather_df: pd.DataFrame) -> pd.DataFrame:
             )
         payload["precipitation"] = np.rint(precip).astype("int64")
     return payload
+
+
+def observation_batch(df, stored, hour):
+    """Fill only missing prior observations within the provider lookback, plus the live row."""
+    stamps = df["timestamp"]
+    known = pd.to_datetime(stored["timestamp"], utc=True)
+    if known.isna().any() or known.empty:
+        raise RuntimeError("Cannot establish existing observation coverage")
+    if stamps.isna().any() or stamps.duplicated().any() or stamps.max() != hour:
+        raise RuntimeError("Invalid or misaligned observation batch")
+    recent = stamps.between(hour - pd.Timedelta(hours=72), hour, inclusive="left")
+    missing = recent & ~stamps.isin(known)
+    return df.loc[missing | stamps.eq(hour)].reset_index(drop=True)
 
 
 def main() -> None:
@@ -72,10 +87,18 @@ def main() -> None:
             stream=True
         )
 
+        expected = os.getenv("EXPECTED_FORECAST_HOUR")
+        if expected:
+            hour = pd.Timestamp(expected)
+            stored = feature_group.select(["timestamp"]).read()
+            df = observation_batch(df, stored, hour)
         print(f"Uploading {len(df)} records...")
 
         insert_and_materialize(feature_group, df)
 
+        if expected:
+            prior = df.loc[df["timestamp"] < hour, "timestamp"]
+            print(f"{name} v{version} delayed observation rows={len(prior)} UTC={prior.astype(str).tolist()}")
         print(f"Successfully uploaded: {name} v{version}")
 
     # 7. Upload raw AQI

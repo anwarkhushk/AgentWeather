@@ -55,7 +55,9 @@ def insert_and_materialize(feature_group, dataframe):
         raise RuntimeError(f"No materialization job returned for {feature_group.name}")
 
     args = job.config.get("defaultArgs", "")
-    for attempt in range(2):
+    # One more bounded chance for consecutive terminal failures (330568, 330574).
+    delays = (15, 60)
+    for attempt in range(len(delays) + 1):
         execution = job.run(args=args, await_termination=False)
         if execution is None:
             raise RuntimeError(f"No execution started for {job.name}. Check for a concurrent run.")
@@ -64,7 +66,8 @@ def insert_and_materialize(feature_group, dataframe):
         deadline = monotonic() + WAIT_SECONDS
         while True:
             # Match the submitted ID, never the most recent job by position.
-            current = next((ex for ex in job.get_executions() if ex.id == execution.id), None)
+            executions = job.get_executions()
+            current = next((ex for ex in executions if ex.id == execution.id), None)
             if current is not None and _terminal(current):
                 break
             remaining = deadline - monotonic()
@@ -74,7 +77,10 @@ def insert_and_materialize(feature_group, dataframe):
             sleep(min(8, remaining))
         if current.success is True:
             return
-        if attempt or current.state not in {"FAILED", "INITIALIZATION_FAILED", "APP_MASTER_START_FAILED"}:
+        if attempt == len(delays) or current.state not in {"FAILED", "INITIALIZATION_FAILED", "APP_MASTER_START_FAILED"}:
             raise RuntimeError(f"{label} ended in {current.state}, final status {current.final_status}")
-        print(f"{label} failed. Retrying materialization in 15 seconds.", flush=True)
-        sleep(15)
+        delay = delays[attempt]
+        if any(not _terminal(ex) for ex in executions if ex.id != execution.id):
+            raise RuntimeError(f"Concurrent materialization for {job.name}. Refusing retry.")
+        print(f"{label} failed. Retrying materialization in {delay} seconds.", flush=True)
+        sleep(delay)

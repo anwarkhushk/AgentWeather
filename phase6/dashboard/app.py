@@ -28,6 +28,7 @@ from data_loader import (
     AQI_EXPLANATION_FILENAME,
     EXPLAINABILITY_DIR,
     extract_latest_forecasts,
+    freshness_status,
     get_data_availability_status,
     load_eda_bundle,
     load_explainability_bundle,
@@ -269,6 +270,12 @@ def main() -> None:
     bundle_live_df = ops_bundle.get("live_observations")
     if bundle_live_df is None:
         bundle_live_df, _ = cached_live_merged()
+
+    timestamps, warning = freshness_status(bundle_live_df, ops_meta)
+    if timestamps:
+        st.caption(f"Karachi time (PKT) · {timestamps}")
+    if warning:
+        st.warning(warning)
 
     # Route to selected dashboard section with graceful exception guard
     try:

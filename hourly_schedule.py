@@ -56,3 +56,15 @@ def plan(fs):
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         print(f"mode={mode}", file=out)
         print(f"hour={hour.isoformat()}", file=out)
+
+
+def record_delivery(state):
+    """Report actual completion separately from the observation/forecast origin."""
+    actual = pd.Timestamp.now(tz="UTC")
+    stamp = pd.Timestamp(state["forecasts"]["AQI"]["feature_timestamp"])
+    if stamp.tzinfo is None:
+        stamp = stamp.tz_localize("Asia/Karachi")
+    origin = stamp.tz_convert("UTC")
+    timing = "on-time" if origin <= actual < origin + pd.Timedelta(hours=1) else "delayed"
+    print(f"Forecast cycle {state['run_id']} origin={origin.isoformat()} "
+          f"completed={actual.isoformat()} delivery={timing} event={os.getenv('GITHUB_EVENT_NAME')}")

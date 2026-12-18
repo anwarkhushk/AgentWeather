@@ -390,6 +390,32 @@ def _current_karachi_hour() -> pd.Timestamp:
     return pd.Timestamp.now(tz="Asia/Karachi").tz_localize(None).floor("h")
 
 
+def freshness_status(live_df, meta, now=None):
+    """Dashboard timestamps are Karachi-local unless explicitly offset."""
+    def local(value):
+        return pd.to_datetime(_format_karachi_naive_iso(value), errors="coerce")
+
+    hour = _current_karachi_hour() if now is None else local(now).floor("h")
+    obs = live_df["timestamp"].max() if live_df is not None and "timestamp" in live_df else None
+    times = {"Observation": local(obs), "Forecast origin": local(meta.get("feature_timestamp")),
+             "Target (+24h)": local(meta.get("target_timestamp"))}
+    labels, warnings = [], []
+    for name, stamp in times.items():
+        if pd.isna(stamp):
+            warnings.append(f"{name} unavailable")
+            continue
+        labels.append(f"{name} {stamp:%Y-%m-%d %H:%M}")
+        if name == "Target (+24h)":
+            if stamp <= hour:
+                warnings.append("Forecast target has passed")
+        elif stamp > hour:
+            warnings.append(f"{name} is future-dated")
+        elif stamp < hour:
+            lag = int((hour - stamp).total_seconds() // 3600)
+            warnings.append(f"{name} is stale ({lag} h behind the current hour)")
+    return " · ".join(labels), ". ".join(warnings)
+
+
 def parse_run_id_utc(run_id: Any) -> pd.Timestamp | None:
     if not run_id:
         return None
