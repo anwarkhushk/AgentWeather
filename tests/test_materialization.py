@@ -115,3 +115,47 @@ class MaterializationSafety(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Concurrent"):
             m.insert_and_materialize(self.group, [])
         self.job.run.assert_called_once()
+
+    @patch("materialization.sleep")
+    def test_frozen_quota_stops_only_matching_execution_and_cleans_logs(self, sleep):
+        failed = execution("FAILED", False)
+        other = execution("FAILED", False, 20)
+        other.download_logs = Mock()
+        self.job.get_executions.return_value = [other, failed]
+        paths = []
+
+        def logs(path):
+            stderr = m.Path(path) / "stderr.log"
+            stderr.write_text('Spark submission failed: pods "driver" is forbidden: '
+                              'exceeded quota: frozen, requested: requests.cpu=1')
+            paths.append(stderr)
+            return None, stderr
+
+        failed.download_logs = logs
+        with self.assertRaisesRegex(RuntimeError, "328700.*compute quota frozen"):
+            m.insert_and_materialize(self.group, [])
+        self.assertFalse(paths[0].exists())
+        other.download_logs.assert_not_called()
+        self.group.insert.assert_called_once()
+        self.job.run.assert_called_once()
+        sleep.assert_not_called()
+        self.job.stop.assert_not_called()
+
+    @patch("materialization.sleep")
+    def test_non_frozen_or_missing_evidence_keeps_bounded_retry(self, sleep):
+        for reason in ("is forbidden: exceeded quota: throttled,", "code=403", None):
+            with self.subTest(reason=reason):
+                def logs(path):
+                    if reason is None:
+                        raise OSError("archive unavailable")
+                    stderr = m.Path(path) / "stderr.log"
+                    stderr.write_text(reason)
+                    return None, stderr
+
+                failed = execution("FAILED", False)
+                failed.download_logs = logs
+                self.job.run.side_effect = [execution("NEW"), execution("NEW", number=2)]
+                self.job.get_executions.side_effect = [[failed], [execution("FINISHED", True, 2)]]
+                m.insert_and_materialize(self.group, [])
+                sleep.assert_called_once_with(15)
+                sleep.reset_mock()

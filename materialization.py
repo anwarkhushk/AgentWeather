@@ -1,4 +1,6 @@
 from datetime import datetime, timezone
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import monotonic, sleep
 
 # Only these versioned groups are consumed or written by each pipeline.
@@ -45,6 +47,20 @@ def wait_for_materializations(project, groups, timeout=WAIT_SECONDS):
         sleep(min(20, remaining))
 
 
+def _frozen_quota(execution):
+    """Inspect only the failed attempt. Never print or retain raw Spark logs."""
+    try:
+        with TemporaryDirectory() as folder:
+            _, stderr = execution.download_logs(path=folder)
+            if stderr:
+                with Path(stderr).open(encoding="utf-8", errors="replace") as stream:
+                    return any("is forbidden: exceeded quota: frozen," in line for line in stream)
+    except Exception:
+        # Unavailable archives are inconclusive. Keep the bounded retry policy.
+        print(f"Could not check quota in archived logs for execution {execution.id}.")
+    return False
+
+
 def insert_and_materialize(feature_group, dataframe):
     """Stage once. Retry only an explicitly failed execution, never an ambiguous one."""
     job, _ = feature_group.insert(
@@ -77,7 +93,13 @@ def insert_and_materialize(feature_group, dataframe):
             sleep(min(8, remaining))
         if current.success is True:
             return
-        if attempt == len(delays) or current.state not in {"FAILED", "INITIALIZATION_FAILED", "APP_MASTER_START_FAILED"}:
+        retryable = current.state in {"FAILED", "INITIALIZATION_FAILED", "APP_MASTER_START_FAILED"}
+        if retryable and _frozen_quota(current):
+            raise RuntimeError(
+                f"{label} ended in {current.state}. Hopsworks compute quota frozen. "
+                "Check the usage dashboard. No materialization retry."
+            )
+        if attempt == len(delays) or not retryable:
             raise RuntimeError(f"{label} ended in {current.state}, final status {current.final_status}")
         delay = delays[attempt]
         if any(not _terminal(ex) for ex in executions if ex.id != execution.id):
