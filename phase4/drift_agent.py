@@ -715,7 +715,7 @@ class DriftAgent:
                 actual_observations_df=effective_actual_df,
                 forecast_ledger_records=combined_ledger,
                 commit_provenance=commit_provenance,
-                active_forecasts=state.get("forecasts") if history_source == "hopsworks:forecast_ledger_v1" else None,
+                active_forecasts=state.get("forecasts") if history_source in ("hopsworks:forecast_ledger_v1", "hopsworks_and_github_fallback") else None,
             )
             for entry in model_drift.values():
                 entry["details"]["forecast_history_source"] = history_source

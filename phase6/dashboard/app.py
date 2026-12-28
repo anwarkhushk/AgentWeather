@@ -29,6 +29,7 @@ from data_loader import (
     EXPLAINABILITY_DIR,
     extract_latest_forecasts,
     freshness_status,
+    with_github_snapshot,
     get_data_availability_status,
     load_eda_bundle,
     load_explainability_bundle,
@@ -105,15 +106,15 @@ def _resolve_hopsworks_credentials() -> tuple[str | None, str | None]:
 @st.cache_data(ttl=120, show_spinner=False)
 def _cached_hopsworks_ops() -> dict[str, Any]:
     api_key, project_name = _resolve_hopsworks_credentials()
-    return load_operational_bundle_with_fallback(
+    return with_github_snapshot(load_operational_bundle_with_fallback(
         api_key=api_key,
         project_name=project_name,
-    )
+    ))
 
 
 @st.cache_data(ttl=30, show_spinner=False)
 def _cached_local_ops() -> dict[str, Any]:
-    return load_phase4_operational_bundle()
+    return with_github_snapshot(load_phase4_operational_bundle())
 
 
 def cached_phase4_ops() -> dict[str, Any]:
@@ -222,6 +223,9 @@ def main() -> None:
         live_source_label = ops_bundle.get("live_source_label", "Local merged_data.csv")
         if data_source == "hopsworks":
             source_pill = pill_html("Hopsworks (read-only)", "ok")
+            cache_ttl_txt = "120s"
+        elif data_source == "github_fallback":
+            source_pill = pill_html("GitHub Actions fallback", "warn")
             cache_ttl_txt = "120s"
         elif ops_bundle.get("fallback_active"):
             source_pill = pill_html("Local JSONL fallback", "warn")

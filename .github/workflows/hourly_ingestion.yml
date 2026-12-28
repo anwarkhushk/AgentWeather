@@ -19,6 +19,8 @@ on:
 
 jobs:
   hourly_pipeline:
+    permissions:
+      contents: write
     concurrency:
       group: agentweather-hourly-ingestion
       cancel-in-progress: false
@@ -75,14 +77,16 @@ jobs:
           project = hopsworks.login(engine="python")
           wait_for_materializations(project, HOURLY)
           from hourly_schedule import plan
-          plan(project.get_feature_store())
+          from weather_fallback import fetch_snapshot
+          plan(project.get_feature_store(), fetch_snapshot())
           '
 
-      - name: Ingest and publish the live hourly features
+      - name: Ingest live features and select storage
+        id: ingest
         if: steps.slot.outputs.mode != 'skip'
         env:
           EXPECTED_FORECAST_HOUR: ${{ steps.slot.outputs.hour }}
-        run: python ingest_features.py --publish
+        run: python weather_fallback.py
 
       # DriftAgent reads the versioned Phase 3 training split from the checkout.
       # Daily and drift-triggered training still read the Feature Store directly.
@@ -90,8 +94,9 @@ jobs:
         if: steps.slot.outputs.mode != 'skip'
         env:
           EXPECTED_FORECAST_HOUR: ${{ steps.slot.outputs.hour }}
+          STORAGE: ${{ steps.ingest.outputs.storage }}
           RUN_TYPE: ${{ steps.slot.outputs.mode }}
-        run: python run_phase4_agents.py --run-type "$RUN_TYPE" --use-remote-hopsworks --enable-remote-writes
+        run: python run_phase4_agents.py --run-type "$RUN_TYPE" --use-remote-hopsworks --hourly-storage "$STORAGE"
 
       - name: Extract retrain_triggered from shared_state.json
         id: check_drift
@@ -101,7 +106,7 @@ jobs:
           import json, os
           from pathlib import Path
 
-          state_path = Path("phase4_storage/shared_state.json")
+          state_path = Path(os.environ["RUNNER_TEMP"]) / "hourly-state/shared_state.json"
           state = json.loads(state_path.read_text(encoding="utf-8"))
           retrain = bool(state.get("retrain_triggered", False))
           notices = state.get("team_notifications", [])

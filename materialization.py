@@ -47,6 +47,10 @@ def wait_for_materializations(project, groups, timeout=WAIT_SECONDS):
         sleep(min(20, remaining))
 
 
+class FrozenQuota(RuntimeError):
+    """A confirmed frozen Spark quota, distinct from permission or data errors."""
+
+
 def _frozen_quota(execution):
     """Inspect only the failed attempt. Never print or retain raw Spark logs."""
     try:
@@ -95,7 +99,7 @@ def insert_and_materialize(feature_group, dataframe):
             return
         retryable = current.state in {"FAILED", "INITIALIZATION_FAILED", "APP_MASTER_START_FAILED"}
         if retryable and _frozen_quota(current):
-            raise RuntimeError(
+            raise FrozenQuota(
                 f"{label} ended in {current.state}. Hopsworks compute quota frozen. "
                 "Check the usage dashboard. No materialization retry."
             )

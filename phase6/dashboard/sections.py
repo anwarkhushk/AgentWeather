@@ -1435,6 +1435,7 @@ def render_drift_monitoring(ops_bundle: dict[str, Any]) -> None:
     drift_origin_name = (
         "Hopsworks `drift_log` v1"
         if ops_bundle.get("data_source") == "hopsworks"
+        else "GitHub Actions fallback" if ops_bundle.get("data_source") == "github_fallback"
         else "phase4_storage/drift_log.jsonl"
     )
 

@@ -6,8 +6,7 @@ import pandas as pd
 from forecast_ledger_state import STATE_FEATURE_GROUP, decode_checkpoint
 from phase4.config import FORECAST_LEDGER_FG_NAME, FORECAST_LEDGER_FG_VERSION
 
-METRICS = {"AQI", "Temperature", "Humidity", "Wind speed", "Wind direction",
-           "Precipitation", "Rain probability", "UV"}
+from weather_snapshot import METRICS
 
 
 def decide(fs, hour, requested="auto"):
@@ -49,9 +48,12 @@ def decide(fs, hour, requested="auto"):
     return "daily"
 
 
-def plan(fs):
+def plan(fs, fallback=None):
     hour = pd.Timestamp.now(tz="UTC").floor("h")
     mode = decide(fs, hour, os.getenv("INPUT_RUN_TYPE") or "auto")
+    if fallback:
+        from weather_fallback import fallback_decision
+        mode = fallback_decision(fallback, hour, mode)
     print(f"UTC observation hour {hour}, decision={mode}")
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         print(f"mode={mode}", file=out)

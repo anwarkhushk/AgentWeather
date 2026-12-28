@@ -84,7 +84,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn("event == 'schedule'", gate["if"])
         self.assertIn("head_repository.full_name == github.repository", gate["if"])
         follow = recovery["jobs"]["current_hour"]
-        self.assertEqual(follow["permissions"], {"contents":"read","issues":"write"})
+        self.assertEqual(follow["permissions"], {"contents":"write","issues":"write"})
         self.assertEqual(follow["uses"], "./.github/workflows/hourly_ingestion.yml")
         self.assertEqual(follow["if"], "needs.boundary.outputs.crossed == 'true'")
         for end, expected in [("2026-12-18T23:59:59Z", ""), ("2026-12-19T00:00:00Z", "crossed=true")]:

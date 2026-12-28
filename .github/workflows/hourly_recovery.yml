@@ -33,7 +33,7 @@ jobs:
     needs: boundary
     if: needs.boundary.outputs.crossed == 'true'
     permissions:
-      contents: read
+      contents: write
       issues: write
     uses: ./.github/workflows/hourly_ingestion.yml
     secrets: inherit

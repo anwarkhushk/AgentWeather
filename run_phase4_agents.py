@@ -26,9 +26,15 @@ def main():
         action="store_true",
         help="Enable remote Hopsworks Feature Store writes for logs (requires approval).",
     )
+    parser.add_argument("--hourly-storage", choices=["primary", "fallback"])
     args = parser.parse_args()
 
-    store = LedgerStore(enable_remote_writes=args.enable_remote_writes)
+    live_df = None
+    if args.hourly_storage:
+        from weather_fallback import prepare_agents
+        store, live_df = prepare_agents(args.hourly_storage)
+    else:
+        store = LedgerStore(enable_remote_writes=args.enable_remote_writes)
     f_agent = ForecastAgent(
         ledger_store=store,
         use_remote_hopsworks=args.use_remote_hopsworks,
@@ -38,6 +44,7 @@ def main():
         run_type=args.run_type,
         ledger_store=store,
         forecast_agent=f_agent,
+        live_df=live_df,
     )
 
     print("=" * 72)
@@ -86,6 +93,9 @@ def main():
     if final_state.get("errors") or has_failed_node:
         print("\nErrors:", final_state.get("errors", []))
         raise SystemExit(1)
+    if args.hourly_storage == "fallback":
+        from weather_fallback import publish
+        publish(store, live_df)
 
 
 if __name__ == "__main__":

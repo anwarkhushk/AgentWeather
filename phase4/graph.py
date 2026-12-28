@@ -124,6 +124,9 @@ def run_agentweather_pipeline(
     history = store.read_forecast_ledger(use_remote_hopsworks=True) if use_remote else []
     history_source = "hopsworks:forecast_ledger_v1" if use_remote else "local_forecast_ledger_jsonl"
     if use_remote:
+        if getattr(store, "fallback_history", None):
+            history = history + store.fallback_history
+            history_source = "hopsworks_and_github_fallback"
         prev_state = store.read_remote_shared_state()
         if not prev_state:
             prev_state = store.reconstruct_shared_state_from_ledger_records(history, source=history_source)

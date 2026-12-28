@@ -1148,6 +1148,55 @@ def load_operational_bundle_with_fallback(
         return local_bundle
 
 
+def prefer_live_snapshot(bundle, snapshot):
+    """Use a complete, newer fallback only. Never give it Hudi provenance."""
+    from weather_snapshot import utc, validate
+
+    state = snapshot["state"]
+    origin = validate(state)
+    primary_stamp = (bundle.get("shared_state") or {}).get("feature_timestamp")
+    if primary_stamp and origin <= utc(primary_stamp):
+        return bundle
+    frame = pd.DataFrame(snapshot["observations"])
+    live, provenance, error = normalize_live_observations_with_provenance(frame)
+    expected = pd.date_range(end=origin.tz_convert("Asia/Karachi").tz_localize(None), periods=24, freq="h")
+    if error or not pd.DatetimeIndex(live.timestamp.tail(24)).equals(expected):
+        raise ValueError("Incomplete fallback observation window")
+    calls = snapshot["calls"]
+    primary = bundle.get("data_source") == "hopsworks"
+    def prior(key):
+        return bundle.get(key, []) if primary else []
+    return dict(bundle, shared_state=state, data_source="github_fallback",
+                source_label="GitHub Actions · Hopsworks quota fallback",
+                live_source_label="Fresh API ingestion · GitHub Actions" if origin == pd.Timestamp.now(tz="UTC").floor("h")
+                                  else "API ingestion · GitHub Actions",
+                live_data_source="github_fallback", live_provenance=provenance,
+                live_observations=live, live_fallback_active=True, fallback_active=True,
+                fallback_reason="Hopsworks compute quota frozen at ingestion",
+                live_fallback_reason="Using the API observations saved with this forecast",
+                forecast_ledger=prior("forecast_ledger") + snapshot["history"],
+                drift_log=prior("drift_log") + snapshot["drift"],
+                agent_call_log=prior("agent_call_log") + calls,
+                agent_failure_log=prior("agent_failure_log") +
+                    [r for r in calls if str(r.get("status")).startswith("FAILED")])
+
+
+def with_github_snapshot(bundle):
+    import requests
+    try:
+        # A new cache key per refresh prevents stale raw-content CDN responses.
+        response = requests.get(
+            "https://raw.githubusercontent.com/anwarkhushk/AgentWeather/weather-live/live.json",
+            params={"window": int(pd.Timestamp.now().timestamp()) // 120}, timeout=10)
+        if response.status_code == 404:
+            return bundle
+        response.raise_for_status()
+        return prefer_live_snapshot(bundle, response.json())
+    except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError):
+        return dict(bundle, warnings={**bundle.get("warnings", {}),
+                                      "fallback": "Could not verify the GitHub forecast snapshot."})
+
+
 def extract_latest_forecasts(bundle: dict[str, Any]) -> tuple[dict[str, dict[str, Any]], dict[str, Any]]:
     """
     Extract the latest forecast dictionary per metric from shared_state (local or
@@ -1174,7 +1223,7 @@ def extract_latest_forecasts(bundle: dict[str, Any]) -> tuple[dict[str, dict[str
             )
         )
         meta = {
-            "source": source_desc,
+            "source": "github:weather-live" if data_source == "github_fallback" else source_desc,
             "data_source": data_source,
             "run_id": state.get("run_id"),
             "run_type": state.get("run_type"),
@@ -1260,6 +1309,7 @@ def extract_weather_report(bundle: dict[str, Any]) -> dict[str, Any]:
             "source_label": (
                 "Hopsworks Feature Store (agent_call_log v1)"
                 if is_remote
+                else "GitHub Actions fallback" if bundle.get("data_source") == "github_fallback"
                 else "Latest Shared State (phase4_storage/shared_state.json)"
             ),
             "report_source": state.get("weather_report_source") or "shared_state",
@@ -1286,6 +1336,7 @@ def extract_weather_report(bundle: dict[str, Any]) -> dict[str, Any]:
         log_origin = (
             "Hopsworks `agent_call_log` v1"
             if is_remote
+            else "GitHub Actions fallback" if bundle.get("data_source") == "github_fallback"
             else "`agent_call_log.jsonl`"
         )
         note = (
